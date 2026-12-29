@@ -464,22 +464,35 @@ static bool read_spi_chip(UsbDev *dev, const EepromChip *chip,
     uint32_t total = chip->size_bytes;
     uint32_t offset = 0;
     uint32_t chunk_max = SPI_READ_MAX_CHUNK;
+    bool cs_open = false;
 
     while (offset < total) {
         if (cb && !cb(offset, total, userdata)) {
+            if (cs_open) spi_send_cmd(dev, SPI_CMD_RELEASE, 0);
             set_err(err_buf, err_sz, "Leitura SPI cancelada pelo usuario");
             return false;
         }
 
         uint32_t chunk = total - offset;
         if (chunk > chunk_max) chunk = chunk_max;
+        bool more = (offset + chunk) < total;
 
-        uint16_t addr_lo = (uint16_t)(offset & 0xFFFFu);
-        uint8_t  addr_hi = (uint8_t)((offset >> 16) & 0xFFu);
-        uint16_t windex  = PACK_SPI_WINDEX(addr_hi, chip->addr_bytes);
+        int r;
+        if (!cs_open) {
+            uint16_t addr_lo = (uint16_t)(offset & 0xFFFFu);
+            uint8_t  addr_hi = (uint8_t)((offset >> 16) & 0xFFu);
+            uint16_t windex  = PACK_SPI_WINDEX(addr_hi, chip->addr_bytes);
+            if (more) windex |= SPI_FLAG_KEEP_CS;
 
-        int r = ctrl_in(dev, REQ_SPI_READ, addr_lo, windex, out_buf + offset, (uint16_t)chunk);
+            r = ctrl_in(dev, REQ_SPI_READ, addr_lo, windex, out_buf + offset, (uint16_t)chunk);
+            if (r == (int)chunk && more) cs_open = true;
+        } else {
+            r = ctrl_in(dev, REQ_SPI_READ_CONT, more ? 1u : 0u, 0, out_buf + offset, (uint16_t)chunk);
+            if (!more) cs_open = false;
+        }
+
         if (r != (int)chunk) {
+            if (cs_open) spi_send_cmd(dev, SPI_CMD_RELEASE, 0);
             snprintf(err_buf, (size_t)err_sz, "Erro USB na leitura SPI em 0x%06X (%s)",
                      offset, r < 0 ? libusb_error_name(r) : "tamanho incompleto");
             if (r < 0) usb_dev_close(dev);

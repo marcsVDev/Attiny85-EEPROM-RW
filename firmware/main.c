@@ -114,6 +114,7 @@ static uint8_t  i2c_ready = 0;
 
 /* Streaming read state (shared by I2C & SPI) */
 static uint16_t read_remaining = 0;
+static uint8_t  spi_keep_cs    = 0;
 
 /* Streaming I2C bus scan state */
 static uint8_t  scan_byte_idx = 0;
@@ -401,6 +402,24 @@ usbMsgLen_t usbFunctionSetup(uchar data[8]) {
         spi_write_byte(0x03u); /* READ */
         spi_send_addr(abytes, addr_hi, rq->wValue.word);
         read_remaining = len;
+        spi_keep_cs = UNPACK_SPI_KEEP_CS(rq->wIndex.word);
+        active_op = OP_SPI_READ;
+        last_err = ERR_OK;
+        return USB_NO_MSG;
+    }
+
+    case REQ_SPI_READ_CONT: {
+        if (dev_state == DEV_STATE_BUSY) {
+            last_err = ERR_BUSY;
+            return 0;
+        }
+        uint16_t len = rq->wLength.word;
+        if (len == 0) {
+            spi_cs_high();
+            return 0;
+        }
+        read_remaining = len;
+        spi_keep_cs = rq->wValue.bytes[0] ? 1u : 0u;
         active_op = OP_SPI_READ;
         last_err = ERR_OK;
         return USB_NO_MSG;
@@ -458,7 +477,9 @@ uchar usbFunctionRead(uchar *data, uchar len) {
                 data[i] = spi_read_byte();
                 read_remaining--;
                 if (read_remaining == 0) {
-                    spi_cs_high();
+                    if (!spi_keep_cs) {
+                        spi_cs_high();
+                    }
                     active_op = OP_NONE;
                 }
             } else {

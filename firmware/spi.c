@@ -33,19 +33,21 @@ static inline uint8_t io_sample(void) {
     return (PINB & (1u << SPI_IO_BIT)) ? 1u : 0u;
 }
 
-/* ~1.2 us delay gives comfortable rise time with 4.7k pull-up (~250-350 kHz SPI) */
+/* ~2 us half-period: crisp rise & 2x faster SPI with 2.2k-4.7k pull-ups (~220 kHz) */
 static inline void spi_delay(void) {
-    _delay_us(1.2);
+    _delay_us(2);
 }
 
 void spi_cs_high(void) {
     DDRB  |= (uint8_t)(1u << SPI_CS_BIT);
     PORTB |= (uint8_t)(1u << SPI_CS_BIT);
+    _delay_us(8); /* Settle time for /CS resistor divider */
 }
 
 void spi_cs_low(void) {
     DDRB  |= (uint8_t)(1u << SPI_CS_BIT);
     PORTB &= (uint8_t)~(1u << SPI_CS_BIT);
+    _delay_us(8); /* Settle time for /CS resistor divider before first SCLK */
 }
 
 void spi_init(void) {
@@ -67,6 +69,7 @@ void spi_write_byte(uint8_t data) {
         sck_release(); /* Rising edge: Flash latches SI */
         spi_delay();
         sck_low();
+        spi_delay();   /* Clean hold time before changing SI for next bit */
     }
     io_release();
 }

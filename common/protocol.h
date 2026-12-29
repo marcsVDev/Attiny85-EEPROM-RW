@@ -37,8 +37,9 @@ enum {
     REQ_SPI_JEDEC    = 0x10, /* IN:  3 bytes [mfr_id, mem_type, capacity_id] (cmd 0x9F)      */
     REQ_SPI_RDSR     = 0x11, /* IN:  1 byte Status Register (cmd 0x05; bit0=WIP, bit1=WEL)   */
     REQ_SPI_CMD      = 0x12, /* IN:  wValue=cmd_id, wIndex=sector_idx -> 1 byte (1=OK,0=ERR) */
-    REQ_SPI_READ     = 0x13, /* IN:  wValue=addr[15:0], wIndex=addr[23:16]|(abytes<<8)       */
-    REQ_SPI_WRITE    = 0x14  /* OUT: wValue=addr[15:0], wIndex=addr[23:16]|(abytes<<8)       */
+    REQ_SPI_READ      = 0x13, /* IN:  wValue=addr[15:0], wIndex=addr[23:16]|(abytes<<8)|keep  */
+    REQ_SPI_WRITE     = 0x14, /* OUT: wValue=addr[15:0], wIndex=addr[23:16]|(abytes<<8)       */
+    REQ_SPI_READ_CONT = 0x15  /* IN:  continue streaming SPI read (wValue: 1=keep CS, 0=end)  */
 };
 
 /* Sub-commands for REQ_SPI_CMD (wValue) */
@@ -77,11 +78,13 @@ enum {
 #define UNPACK_DEV7(windex)       ((uint8_t)((windex) & 0x7Fu))
 #define UNPACK_ADDR_BYTES(windex) ((uint8_t)(((windex) >> 8) & 0x03u))
 
-/* Helper macros for SPI wIndex packing: low byte = addr[23:16], high byte = addr_bytes (2 or 3) */
+/* Helper macros for SPI wIndex packing: low byte = addr[23:16], bits 8..9 = addr_bytes (2 or 3), bit 15 = keep CS */
+#define SPI_FLAG_KEEP_CS              0x8000u
 #define PACK_SPI_WINDEX(addr_hi, addr_bytes) \
     ((uint16_t)(((uint16_t)((addr_hi) & 0xFFu)) | ((uint16_t)(((addr_bytes) & 0x03u) << 8))))
 
 #define UNPACK_SPI_ADDR_HI(windex)    ((uint8_t)((windex) & 0xFFu))
 #define UNPACK_SPI_ADDR_BYTES(windex) ((uint8_t)(((windex) >> 8) & 0x03u))
+#define UNPACK_SPI_KEEP_CS(windex)    (((windex) & SPI_FLAG_KEEP_CS) ? 1u : 0u)
 
 #endif /* ATTINY_EEPROM_PROTOCOL_H */

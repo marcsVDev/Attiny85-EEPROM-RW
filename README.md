@@ -74,7 +74,7 @@ Olhando o **MX25L4005** (DIP-8 ou SOIC-8) **de cima** com o chanfro (`U`) / boli
 
 ### Lista de peças para SPI 3.3V (MX25L4005)
 - 1× Regulador **3.3V** (ex.: `AMS1117-3.3` + capacitor 10 µF na saída, ou fonte externa 3.3V com **GND em comum** com o Digispark)
-- 2× Resistores **4.7 kΩ** (pull-ups de `P0` e `P2` para **3.3V**)
+- 2× Resistores **2.2 kΩ a 4.7 kΩ** (pull-ups de `P0` e `P2` para **3.3V** — `2.2 kΩ` recomendado para bordas de clock mais limpas!)
 - 2× Resistores **1 kΩ** (1 entre `SI` e `SO`; 1 na série do divisor de `P1`)
 - 1× Resistor **2 kΩ** (ou **2.2 kΩ**, do pino `/CS` para `GND` formando o divisor 5V→3.3V)
 
