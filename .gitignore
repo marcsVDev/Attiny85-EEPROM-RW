@@ -1,0 +1,16 @@
+# Build artifacts
+*.o
+*.elf
+*.hex
+firmware/build/
+app/eeprom_gui
+tools/
+
+# External dependencies (fetched automatically by scripts/setup_arch.sh)
+vendor/
+
+# Dumps / temporary files
+*.bin
+*.eep
+*.rom
+*.csv

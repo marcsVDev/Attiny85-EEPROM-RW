@@ -1,0 +1,11 @@
+# udev rules for Digispark ATtiny85 (Micronucleus bootloader)
+# and the ATtiny85-EEPROM Programmer (V-USB custom device).
+#
+# Install to: /etc/udev/rules.d/49-digispark-eeprom.rules
+
+# Micronucleus Bootloader (Digispark ATtiny85)
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="16d0", ATTRS{idProduct}=="0753", MODE:="0666", TAG+="uaccess"
+KERNEL=="ttyACM*", ATTRS{idVendor}=="16d0", ATTRS{idProduct}=="0753", MODE:="0666", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# ATtiny85-EEPROM Programmer (V-USB shared libusb VID:PID)
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="16c0", ATTRS{idProduct}=="05dc", MODE:="0666", TAG+="uaccess"
