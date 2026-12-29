@@ -6,16 +6,39 @@
 #include <ctype.h>
 
 static const EepromChip g_chips[] = {
-    { "24C01",    128u,   8u, 1u, 0u },
-    { "24C02",    256u,   8u, 1u, 0u },
-    { "24C04",    512u,  16u, 1u, 1u },
-    { "24C08",   1024u,  16u, 1u, 2u },
-    { "24C16",   2048u,  16u, 1u, 3u },
-    { "24C32",   4096u,  32u, 2u, 0u },
-    { "24C64",   8192u,  32u, 2u, 0u },
-    { "24C128", 16384u,  64u, 2u, 0u },
-    { "24C256", 32768u,  64u, 2u, 0u },
-    { "24C512", 65536u, 128u, 2u, 0u },
+    /* ==================== I2C 24Cxx EEPROMs ==================== */
+    { "24C01",    BUS_I2C,     128u,   8u, 1u, 0u, false, false, 0,    0,    0    },
+    { "24C02",    BUS_I2C,     256u,   8u, 1u, 0u, false, false, 0,    0,    0    },
+    { "24C04",    BUS_I2C,     512u,  16u, 1u, 1u, false, false, 0,    0,    0    },
+    { "24C08",    BUS_I2C,    1024u,  16u, 1u, 2u, false, false, 0,    0,    0    },
+    { "24C16",    BUS_I2C,    2048u,  16u, 1u, 3u, false, false, 0,    0,    0    },
+    { "24C32",    BUS_I2C,    4096u,  32u, 2u, 0u, false, false, 0,    0,    0    },
+    { "24C64",    BUS_I2C,    8192u,  32u, 2u, 0u, false, false, 0,    0,    0    },
+    { "24C128",   BUS_I2C,   16384u,  64u, 2u, 0u, false, false, 0,    0,    0    },
+    { "24C256",   BUS_I2C,   32768u,  64u, 2u, 0u, false, false, 0,    0,    0    },
+    { "24C512",   BUS_I2C,   65536u, 128u, 2u, 0u, false, false, 0,    0,    0    },
+
+    /* ==================== SPI NOR Flash (3.3V) ==================== */
+    { "MX25L4005",  BUS_SPI,   524288u, 256u, 3u, 0u, true,  true,  0xC2, 0x20, 0x13 },
+    { "MX25L2005",  BUS_SPI,   262144u, 256u, 3u, 0u, true,  true,  0xC2, 0x20, 0x12 },
+    { "MX25L8005",  BUS_SPI,  1048576u, 256u, 3u, 0u, true,  true,  0xC2, 0x20, 0x14 },
+    { "MX25L1605",  BUS_SPI,  2097152u, 256u, 3u, 0u, true,  true,  0xC2, 0x20, 0x15 },
+    { "MX25L3205",  BUS_SPI,  4194304u, 256u, 3u, 0u, true,  true,  0xC2, 0x20, 0x16 },
+    { "MX25L6405",  BUS_SPI,  8388608u, 256u, 3u, 0u, true,  true,  0xC2, 0x20, 0x17 },
+    { "W25Q40",     BUS_SPI,   524288u, 256u, 3u, 0u, true,  true,  0xEF, 0x40, 0x13 },
+    { "W25Q80",     BUS_SPI,  1048576u, 256u, 3u, 0u, true,  true,  0xEF, 0x40, 0x14 },
+    { "W25Q16",     BUS_SPI,  2097152u, 256u, 3u, 0u, true,  true,  0xEF, 0x40, 0x15 },
+    { "W25Q32",     BUS_SPI,  4194304u, 256u, 3u, 0u, true,  true,  0xEF, 0x40, 0x16 },
+    { "W25Q64",     BUS_SPI,  8388608u, 256u, 3u, 0u, true,  true,  0xEF, 0x40, 0x17 },
+    { "W25Q128",    BUS_SPI, 16777216u, 256u, 3u, 0u, true,  true,  0xEF, 0x40, 0x18 },
+    { "GD25Q32",    BUS_SPI,  4194304u, 256u, 3u, 0u, true,  true,  0xC8, 0x40, 0x16 },
+    { "GD25Q64",    BUS_SPI,  8388608u, 256u, 3u, 0u, true,  true,  0xC8, 0x40, 0x17 },
+
+    /* ==================== SPI 25xxx EEPROMs (5V / 3.3V) ==================== */
+    { "25LC080",    BUS_SPI,     1024u,  16u, 2u, 0u, false, false, 0,    0,    0    },
+    { "25LC640",    BUS_SPI,     8192u,  32u, 2u, 0u, false, false, 0,    0,    0    },
+    { "25LC256",    BUS_SPI,    32768u,  64u, 2u, 0u, false, false, 0,    0,    0    },
+    { "25LC512",    BUS_SPI,    65536u, 128u, 2u, 0u, false, false, 0,    0,    0    },
 };
 
 const EepromChip *chip_get(int index) {
@@ -29,6 +52,62 @@ int chip_count(void) {
     return (int)(sizeof(g_chips) / sizeof(g_chips[0]));
 }
 
+int chip_first_for_bus(BusMode bus) {
+    int n = chip_count();
+    for (int i = 0; i < n; i++) {
+        if (g_chips[i].bus == bus) return i;
+    }
+    return 0;
+}
+
+int chip_next_for_bus(int current_idx, BusMode bus, int delta) {
+    int n = chip_count();
+    int step = (delta >= 0) ? 1 : -1;
+    int idx = current_idx;
+    for (int tries = 0; tries < n; tries++) {
+        idx = (idx + step + n) % n;
+        if (g_chips[idx].bus == bus) return idx;
+    }
+    return chip_first_for_bus(bus);
+}
+
+int chip_find_by_jedec(uint8_t mfr, uint8_t type, uint8_t cap) {
+    int n = chip_count();
+    for (int i = 0; i < n; i++) {
+        if (g_chips[i].bus == BUS_SPI &&
+            g_chips[i].jedec_mfr == mfr &&
+            g_chips[i].jedec_type == type &&
+            g_chips[i].jedec_cap == cap) {
+            return i;
+        }
+    }
+    /* Fallback: match by capacity byte if valid Macronix/Winbond/GD density (0x12..0x18) */
+    if (cap >= 0x12 && cap <= 0x18) {
+        uint32_t expected_sz = 1u << cap;
+        for (int i = 0; i < n; i++) {
+            if (g_chips[i].bus == BUS_SPI && g_chips[i].is_nor_flash &&
+                g_chips[i].size_bytes == expected_sz) {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+const char *chip_jedec_vendor_name(uint8_t mfr) {
+    switch (mfr) {
+    case 0xC2: return "Macronix";
+    case 0xEF: return "Winbond";
+    case 0xC8: return "GigaDevice";
+    case 0x1C: return "EON";
+    case 0xBF: return "SST/Microchip";
+    case 0x20: return "Micron/ST";
+    case 0x9D: return "ISSI";
+    case 0x1F: return "Adesto/Atmel";
+    default:   return "Desconhecido";
+    }
+}
+
 void chip_encode_address(const EepromChip *chip, uint8_t base_dev7, uint32_t offset,
                          uint8_t *out_dev7, uint16_t *out_mem_addr) {
     if (chip->addr_bytes == 1u) {
@@ -39,6 +118,16 @@ void chip_encode_address(const EepromChip *chip, uint8_t base_dev7, uint32_t off
     } else {
         *out_dev7 = base_dev7;
         *out_mem_addr = (uint16_t)(offset & 0xFFFFu);
+    }
+}
+
+void format_size_human(uint32_t bytes, char *buf, size_t buf_sz) {
+    if (bytes >= 1048576u) {
+        snprintf(buf, buf_sz, "%u MB", bytes / 1048576u);
+    } else if (bytes >= 1024u) {
+        snprintf(buf, buf_sz, "%u KB", bytes / 1024u);
+    } else {
+        snprintf(buf, buf_sz, "%u B", bytes);
     }
 }
 
@@ -138,13 +227,13 @@ bool file_export_csv(const char *path, const uint8_t *buf, uint32_t len,
             char bin[12];
             format_byte_bin(v, bin, sizeof(bin));
             if (v == '"') {
-                fprintf(f, "0x%04X,0x%02X,%u,%s,\"\"\"\"\n", i, v, (unsigned)v, bin);
+                fprintf(f, "0x%06X,0x%02X,%u,%s,\"\"\"\"\n", i, v, (unsigned)v, bin);
             } else if (v >= 0x20 && v <= 0x7E) {
-                fprintf(f, "0x%04X,0x%02X,%u,%s,\"%c\"\n", i, v, (unsigned)v, bin, (char)v);
+                fprintf(f, "0x%06X,0x%02X,%u,%s,\"%c\"\n", i, v, (unsigned)v, bin, (char)v);
             } else {
                 char esc[8];
                 format_byte_ascii_label(v, esc, sizeof(esc));
-                fprintf(f, "0x%04X,0x%02X,%u,%s,\"%s\"\n", i, v, (unsigned)v, bin, esc);
+                fprintf(f, "0x%06X,0x%02X,%u,%s,\"%s\"\n", i, v, (unsigned)v, bin, esc);
             }
         }
     } else {
@@ -155,7 +244,7 @@ bool file_export_csv(const char *path, const uint8_t *buf, uint32_t len,
         fprintf(f, "\n");
 
         for (uint32_t row = 0; row < len; row += 16) {
-            fprintf(f, "0x%04X", row);
+            fprintf(f, "0x%06X", row);
             for (uint32_t c = 0; c < 16 && (row + c) < len; c++) {
                 uint8_t v = buf[row + c];
                 if (mode == DECODE_HEX) {
@@ -188,7 +277,6 @@ static bool parse_byte_token(const char *tok, uint8_t *out_val) {
     while (*tok && isspace((unsigned char)*tok)) tok++;
     if (*tok == '\0') return false;
 
-    /* Quoted ASCII character */
     if (*tok == '"') {
         tok++;
         if (*tok == '\0') return false;
@@ -205,7 +293,6 @@ static bool parse_byte_token(const char *tok, uint8_t *out_val) {
         return false;
     }
 
-    /* 0xHH hex */
     if (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
         char *end = NULL;
         unsigned long v = strtoul(tok + 2, &end, 16);
@@ -216,7 +303,6 @@ static bool parse_byte_token(const char *tok, uint8_t *out_val) {
         return false;
     }
 
-    /* 8-bit binary string (0b... or exactly 8 chars of 0/1) */
     if (tok[0] == '0' && (tok[1] == 'b' || tok[1] == 'B')) {
         char *end = NULL;
         unsigned long v = strtoul(tok + 2, &end, 2);
@@ -241,7 +327,6 @@ static bool parse_byte_token(const char *tok, uint8_t *out_val) {
         return true;
     }
 
-    /* Decimal 0..255 */
     if (isdigit((unsigned char)tok[0])) {
         char *end = NULL;
         unsigned long v = strtoul(tok, &end, 10);
@@ -251,10 +336,8 @@ static bool parse_byte_token(const char *tok, uint8_t *out_val) {
         }
     }
 
-    /* Plain 2-char hex fallback (e.g. A5, FF) */
     if (len == 2 && isxdigit((unsigned char)tok[0]) && isxdigit((unsigned char)tok[1])) {
-        char *end = NULL;
-        unsigned long v = strtoul(tok, &end, 16);
+        unsigned long v = strtoul(tok, NULL, 16);
         if (v <= 255ul) {
             *out_val = (uint8_t)v;
             return true;
@@ -274,7 +357,6 @@ bool file_import_csv(const char *path, uint8_t *buf, uint32_t max_len, uint32_t 
     uint32_t count = 0;
 
     while (fgets(line, sizeof(line), f)) {
-        /* Trim newline */
         size_t l = strlen(line);
         while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) {
             line[--l] = '\0';
@@ -293,7 +375,6 @@ bool file_import_csv(const char *path, uint8_t *buf, uint32_t max_len, uint32_t 
         }
         saw_header = true;
 
-        /* Tokenize by comma (handling simple quotes) */
         char *cols[32];
         int ncols = 0;
         char *p = line;
@@ -326,7 +407,6 @@ bool file_import_csv(const char *path, uint8_t *buf, uint32_t max_len, uint32_t 
                 }
             }
         } else {
-            /* Matrix or raw byte list: skip col 0 if it looks like an offset (0x.... with >1 cols) */
             int start_col = 0;
             if (ncols > 2 && cols[0][0] == '0' && (cols[0][1] == 'x' || cols[0][1] == 'X') && strlen(cols[0]) >= 5) {
                 start_col = 1;
@@ -349,33 +429,24 @@ void fill_demo_buffer(uint8_t *buf, uint32_t len, const EepromChip *chip) {
     memset(buf, 0xFF, len);
 
     const char *header = "ATTINY85-EEPROM\0";
-    uint32_t hlen = 16;
-    if (len >= hlen) memcpy(buf, header, hlen);
+    if (len >= 16) memcpy(buf, header, 16);
 
     char info[128];
     snprintf(info, sizeof(info),
-             "Chip=%s;Size=%u;I2C=0x50;Mode=24Cxx;\nMarcosLab Digispark CH341-Style Reader/Writer!\n",
-             chip->name, (unsigned)chip->size_bytes);
+             "Chip=%s;Bus=%s;Size=%u;\nMarcosLab Digispark CH341-Style Dual I2C+SPI!\n",
+             chip->name, chip->bus == BUS_SPI ? "SPI-3W" : "I2C", (unsigned)chip->size_bytes);
     size_t ilen = strlen(info);
     if (len > 16 + ilen) {
         memcpy(buf + 16, info, ilen);
     }
 
-    /* Binary / numeric test table at offset 0x80 */
     if (len >= 0xC0) {
         for (uint32_t i = 0; i < 32; i++) {
             buf[0x80 + i] = (uint8_t)(i * 8u);
         }
-        buf[0xA0] = 0xAA;
-        buf[0xA1] = 0x55;
-        buf[0xA2] = 0x0F;
-        buf[0xA3] = 0xF0;
-        buf[0xA4] = 0x00;
-        buf[0xA5] = 0x01;
-        buf[0xA6] = 0x7F;
-        buf[0xA7] = 0x80;
-        const char *tag = "CRC_OK!";
-        memcpy(buf + 0xA8, tag, 7);
+        buf[0xA0] = 0xAA; buf[0xA1] = 0x55; buf[0xA2] = 0x0F; buf[0xA3] = 0xF0;
+        buf[0xA4] = 0x00; buf[0xA5] = 0x01; buf[0xA6] = 0x7F; buf[0xA7] = 0x80;
+        memcpy(buf + 0xA8, "CRC_OK!", 7);
         buf[0xAF] = 0x00;
     }
 }

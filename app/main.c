@@ -1,13 +1,11 @@
 /*
- * ATtiny85 Digispark EEPROM Programmer - SDL3 Desktop GUI (Pure C)
+ * ATtiny85 Digispark Dual I2C + SPI EEPROM / Flash Programmer - SDL3 GUI (Pure C)
  *
- * Features:
- *   - Hardware control via libusb-1.0 for ATtiny85-EEPROM (I2C 24C01..24C512)
+ * Supports:
+ *   - I2C 24C01..24C512 EEPROMs (P0=SDA, P2=SCL, P1=LED)
+ *   - 3-Wire Open-Drain SPI 25xxx EEPROMs & NOR Flash (MX25L4005, W25Qxx, GD25Qxx)
  *   - 4 View Modes: Hex Editor, Modo Texto, Modo CSV (Detalhado/Matriz), Array em Celulas
- *   - 4 Decode Formats: ASCII, HEX, BIN, DEC (live switching + direct in-place editing)
- *   - Interactive Byte Inspector with clickable 8-bit toggles (b7..b0)
- *   - Native SDL3 file dialogs for .bin and .csv import/export + Clipboard copy
- *   - Non-blocking background worker thread for USB Read/Write/Verify/Scan/Erase
+ *   - 4 Decode Formats: ASCII, HEX, BIN, DEC + Interactive 8-bit toggles in Inspector
  */
 
 #include <SDL3/SDL.h>
@@ -22,6 +20,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "../common/protocol.h"
 #include "chips.h"
 #include "ui.h"
 #include "usb_dev.h"
@@ -38,7 +37,8 @@ typedef enum {
 
 typedef enum {
     JOB_NONE = 0,
-    JOB_SCAN,
+    JOB_SCAN_I2C,
+    JOB_DETECT_SPI,
     JOB_READ,
     JOB_WRITE,
     JOB_VERIFY,
@@ -68,16 +68,20 @@ typedef struct {
     bool          connected;
     uint8_t       led_state;
 
-    /* Selected chip & I2C address */
+    /* Bus & Chip selection */
+    BusMode       bus_mode;
     int           chip_idx;
     uint8_t       i2c_addr;
     uint8_t       scanned_addrs[16];
     int           scanned_count;
+    bool          has_jedec;
+    SpiJedecInfo  last_jedec;
 
-    /* EEPROM working buffer */
-    uint8_t       buf[EEPROM_MAX_SIZE];
-    uint8_t       modified[EEPROM_MAX_SIZE];
-    uint8_t       mismatch[EEPROM_MAX_SIZE];
+    /* Dynamically sized working buffers (128 B .. 16 MB) */
+    uint8_t      *buf;
+    uint8_t      *modified;
+    uint8_t      *mismatch;
+    uint32_t      buf_size;
     uint32_t      modified_count;
     uint32_t      mismatch_count;
     uint32_t      crc32;
@@ -87,8 +91,8 @@ typedef struct {
     /* View & Decode modes */
     ViewMode      view_mode;
     DecodeMode    decode_mode;
-    bool          csv_detailed;      /* true: Offset,Hex,Dec,Bin,ASCII; false: 16-col matrix */
-    bool          hex_edit_ascii;    /* In VIEW_HEX, whether typing goes to ASCII column */
+    bool          csv_detailed;
+    bool          hex_edit_ascii;
 
     /* Navigation & Scrolling */
     uint32_t      selected;
@@ -97,7 +101,7 @@ typedef struct {
     bool          dragging_scroll;
     float         drag_scroll_offset;
 
-    /* Inline keyboard edit buffer (for HEX / DEC / BIN) */
+    /* Inline keyboard edit buffer */
     char          edit_buf[12];
     int           edit_len;
 
@@ -114,14 +118,16 @@ typedef struct {
     uint32_t      job_metric;
     uint64_t      job_start_ms;
     char          job_msg[160];
-    uint8_t       job_buf[EEPROM_MAX_SIZE];
-    uint8_t       job_mismatch[EEPROM_MAX_SIZE];
+    uint8_t      *job_buf;
+    uint8_t      *job_mismatch;
+    uint32_t      job_buf_size;
     uint8_t       job_scan_addrs[16];
     int           job_scan_count;
+    SpiJedecInfo  job_jedec;
     const EepromChip *job_chip;
     uint8_t       job_i2c_addr;
 
-    /* File dialog handoff (portal callbacks may fire off main thread) */
+    /* File dialog handoff */
     SDL_Mutex    *dlg_mutex;
     DialogAction  dlg_pending_action;
     char          dlg_pending_path[1024];
@@ -161,13 +167,59 @@ static void app_log(AppState *app, SDL_Color col, const char *fmt, ...) {
     snprintf(app->status_line, sizeof(app->status_line), "%s", msg);
 }
 
+static bool app_resize_buffers(AppState *app, uint32_t new_size, bool preserve) {
+    if (new_size == 0) new_size = 256;
+    if (app->buf && app->buf_size == new_size) return true;
+
+    uint8_t *nbuf = (uint8_t *)malloc(new_size);
+    uint8_t *nmod = (uint8_t *)calloc(new_size, 1);
+    uint8_t *nmis = (uint8_t *)calloc(new_size, 1);
+    if (!nbuf || !nmod || !nmis) {
+        free(nbuf); free(nmod); free(nmis);
+        return false;
+    }
+    memset(nbuf, 0xFF, new_size);
+
+    if (preserve && app->buf) {
+        uint32_t copy_n = (app->buf_size < new_size) ? app->buf_size : new_size;
+        memcpy(nbuf, app->buf, copy_n);
+        memcpy(nmod, app->modified, copy_n);
+    }
+
+    free(app->buf);
+    free(app->modified);
+    free(app->mismatch);
+    app->buf = nbuf;
+    app->modified = nmod;
+    app->mismatch = nmis;
+    app->buf_size = new_size;
+    if (app->selected >= new_size) app->selected = 0;
+    app->scroll_row = 0.0f;
+    app->stats_dirty = true;
+    return true;
+}
+
+static void app_select_chip(AppState *app, int new_idx, bool log_it) {
+    const EepromChip *chip = chip_get(new_idx);
+    app->chip_idx = new_idx;
+    app->bus_mode = chip->bus;
+    app_resize_buffers(app, chip->size_bytes, false);
+    if (log_it) {
+        char sz[24];
+        format_size_human(chip->size_bytes, sz, sizeof(sz));
+        app_log(app, COL_ACCENT, "Chip: %s (%s, %s%s)",
+                chip->name, sz, chip->bus == BUS_SPI ? "SPI" : "I2C",
+                chip->voltage_3v3 ? ", 3.3V!" : "");
+    }
+}
+
 static void app_recalc_stats(AppState *app) {
-    const EepromChip *chip = chip_get(app->chip_idx);
-    app->crc32 = calc_crc32(app->buf, chip->size_bytes);
-    app->sum16 = calc_sum16(app->buf, chip->size_bytes);
+    if (!app->buf || app->buf_size == 0) return;
+    app->crc32 = calc_crc32(app->buf, app->buf_size);
+    app->sum16 = calc_sum16(app->buf, app->buf_size);
 
     uint32_t mod = 0, mism = 0;
-    for (uint32_t i = 0; i < chip->size_bytes; i++) {
+    for (uint32_t i = 0; i < app->buf_size; i++) {
         if (app->modified[i]) mod++;
         if (app->mismatch[i]) mism++;
     }
@@ -177,8 +229,7 @@ static void app_recalc_stats(AppState *app) {
 }
 
 static void app_set_byte(AppState *app, uint32_t idx, uint8_t val) {
-    const EepromChip *chip = chip_get(app->chip_idx);
-    if (idx >= chip->size_bytes) return;
+    if (!app->buf || idx >= app->buf_size) return;
     if (app->buf[idx] != val) {
         app->buf[idx] = val;
         app->modified[idx] = 1;
@@ -194,18 +245,14 @@ static void app_clear_edit(AppState *app) {
 
 static uint32_t view_bytes_per_row(const AppState *app) {
     switch (app->view_mode) {
-    case VIEW_HEX:
-        return 16u;
+    case VIEW_HEX:   return 16u;
     case VIEW_TEXT:
         if (app->decode_mode == DECODE_ASCII) return 48u;
         if (app->decode_mode == DECODE_BIN)   return 8u;
         return 16u;
-    case VIEW_CSV:
-        return app->csv_detailed ? 1u : 16u;
-    case VIEW_CELLS:
-        return (app->decode_mode == DECODE_BIN) ? 8u : 16u;
-    default:
-        return 16u;
+    case VIEW_CSV:   return app->csv_detailed ? 1u : 16u;
+    case VIEW_CELLS: return (app->decode_mode == DECODE_BIN) ? 8u : 16u;
+    default:         return 16u;
     }
 }
 
@@ -228,8 +275,10 @@ static void app_try_connect(AppState *app, bool quiet_fail) {
     if (usb_dev_open(app->usb, &app->dev_info, err, sizeof(err))) {
         app->connected = true;
         app->led_state = 0;
-        app_log(app, COL_GREEN, "Conectado: ATtiny85-EEPROM v%u.%u (chunk %uB)",
-                app->dev_info.ver_major, app->dev_info.ver_minor, app->dev_info.max_chunk);
+        bool has_spi = (app->dev_info.features & FEAT_SPI_25XXX) != 0;
+        app_log(app, COL_GREEN, "Conectado: ATtiny85 v%u.%u (%s, chunk %uB)",
+                app->dev_info.ver_major, app->dev_info.ver_minor,
+                has_spi ? "I2C+SPI" : "I2C", app->dev_info.max_chunk);
     } else {
         app->connected = false;
         if (!quiet_fail) {
@@ -257,32 +306,35 @@ static int SDLCALL worker_thread_fn(void *userdata) {
     uint32_t metric = 0;
 
     switch (app->job_type) {
-    case JOB_SCAN:
+    case JOB_SCAN_I2C:
         ok = usb_dev_scan(app->usb, app->job_scan_addrs, 16, &app->job_scan_count, err, sizeof(err));
         metric = (uint32_t)app->job_scan_count;
         break;
 
+    case JOB_DETECT_SPI:
+        ok = usb_dev_spi_detect(app->usb, &app->job_jedec, err, sizeof(err));
+        break;
+
     case JOB_READ:
-        ok = usb_dev_read_eeprom(app->usb, app->job_chip, app->job_i2c_addr,
-                                 app->job_buf, worker_progress_cb, app, err, sizeof(err));
+        ok = usb_dev_read_chip(app->usb, app->job_chip, app->job_i2c_addr,
+                               app->job_buf, worker_progress_cb, app, err, sizeof(err));
         break;
 
     case JOB_WRITE:
-        ok = usb_dev_write_eeprom(app->usb, app->job_chip, app->job_i2c_addr,
-                                  app->job_buf, worker_progress_cb, app, err, sizeof(err));
+        ok = usb_dev_write_chip(app->usb, app->job_chip, app->job_i2c_addr,
+                                app->job_buf, worker_progress_cb, app, err, sizeof(err));
         break;
 
     case JOB_ERASE_CHIP:
-        memset(app->job_buf, 0xFF, app->job_chip->size_bytes);
-        ok = usb_dev_write_eeprom(app->usb, app->job_chip, app->job_i2c_addr,
-                                  app->job_buf, worker_progress_cb, app, err, sizeof(err));
+        ok = usb_dev_erase_chip(app->usb, app->job_chip, app->job_i2c_addr,
+                                worker_progress_cb, app, err, sizeof(err));
         break;
 
     case JOB_VERIFY:
-        memset(app->job_mismatch, 0, app->job_chip->size_bytes);
-        ok = usb_dev_verify_eeprom(app->usb, app->job_chip, app->job_i2c_addr,
-                                   app->job_buf, app->job_mismatch, &metric,
-                                   worker_progress_cb, app, err, sizeof(err));
+        memset(app->job_mismatch, 0, app->job_buf_size);
+        ok = usb_dev_verify_chip(app->usb, app->job_chip, app->job_i2c_addr,
+                                 app->job_buf, app->job_mismatch, &metric,
+                                 worker_progress_cb, app, err, sizeof(err));
         break;
 
     case JOB_BLANK:
@@ -311,6 +363,29 @@ static void app_start_job(AppState *app, JobType type) {
     }
 
     const EepromChip *chip = chip_get(app->chip_idx);
+    uint32_t sz = chip->size_bytes;
+
+    /* Allocate/resize worker staging buffers when needed */
+    if (type == JOB_READ || type == JOB_WRITE || type == JOB_VERIFY) {
+        if (app->job_buf_size != sz) {
+            free(app->job_buf);
+            free(app->job_mismatch);
+            app->job_buf = (uint8_t *)malloc(sz);
+            app->job_mismatch = (uint8_t *)calloc(sz, 1);
+            if (!app->job_buf || !app->job_mismatch) {
+                free(app->job_buf); free(app->job_mismatch);
+                app->job_buf = NULL; app->job_mismatch = NULL;
+                app->job_buf_size = 0;
+                app_log(app, COL_RED, "Memoria insuficiente para buffer de %u B", sz);
+                return;
+            }
+            app->job_buf_size = sz;
+        }
+        if (type == JOB_WRITE || type == JOB_VERIFY) {
+            memcpy(app->job_buf, app->buf, sz);
+        }
+    }
+
     app->job_type = type;
     app->job_chip = chip;
     app->job_i2c_addr = app->i2c_addr;
@@ -319,14 +394,10 @@ static void app_start_job(AppState *app, JobType type) {
     app->job_finished_flag = false;
     app->job_ok = false;
     app->job_done = 0;
-    app->job_total = (type == JOB_SCAN) ? 112u : chip->size_bytes;
+    app->job_total = (type == JOB_SCAN_I2C) ? 112u : (type == JOB_DETECT_SPI ? 1u : sz);
     app->job_metric = 0;
     app->job_msg[0] = '\0';
     app->job_start_ms = SDL_GetTicks();
-
-    if (type == JOB_WRITE || type == JOB_VERIFY) {
-        memcpy(app->job_buf, app->buf, chip->size_bytes);
-    }
 
     app->job_thread = SDL_CreateThread(worker_thread_fn, "eeprom_worker", app);
     if (!app->job_thread) {
@@ -338,11 +409,9 @@ static void app_start_job(AppState *app, JobType type) {
 static void app_poll_job(AppState *app) {
     if (!app->job_running) return;
 
-    bool finished = false;
     SDL_LockMutex(app->job_mutex);
-    finished = app->job_finished_flag;
+    bool finished = app->job_finished_flag;
     SDL_UnlockMutex(app->job_mutex);
-
     if (!finished) return;
 
     SDL_WaitThread(app->job_thread, NULL);
@@ -359,11 +428,11 @@ static void app_poll_job(AppState *app) {
     }
 
     switch (app->job_type) {
-    case JOB_SCAN:
+    case JOB_SCAN_I2C:
         app->scanned_count = app->job_scan_count;
         memcpy(app->scanned_addrs, app->job_scan_addrs, sizeof(app->scanned_addrs));
         if (app->scanned_count == 0) {
-            app_log(app, COL_AMBER, "Scan I2C: nenhum dispositivo encontrado (verifique P0/P2 e pull-ups)");
+            app_log(app, COL_AMBER, "Scan I2C: nenhum dispositivo (verifique P0/P2 e pull-ups)");
         } else {
             char list[80] = {0};
             for (int i = 0; i < app->scanned_count; i++) {
@@ -378,36 +447,63 @@ static void app_poll_job(AppState *app) {
         }
         break;
 
+    case JOB_DETECT_SPI: {
+        app->has_jedec = true;
+        app->last_jedec = app->job_jedec;
+        uint8_t m = app->last_jedec.mfr;
+        uint8_t t = app->last_jedec.type;
+        uint8_t c = app->last_jedec.cap;
+        uint8_t sr = app->last_jedec.status_reg;
+        if ((m == 0xFF && t == 0xFF && c == 0xFF) || (m == 0x00 && t == 0x00 && c == 0x00)) {
+            app_log(app, COL_AMBER, "JEDEC ID=%02X %02X %02X: nenhum chip SPI detectado (cheque 3.3V/fios)", m, t, c);
+        } else {
+            int found = chip_find_by_jedec(m, t, c);
+            if (found >= 0) {
+                app_select_chip(app, found, false);
+                app_log(app, COL_GREEN, "SPI Detectado: %s (%s) ID=%02X %02X %02X SR=0x%02X",
+                        chip_get(found)->name, chip_jedec_vendor_name(m), m, t, c, sr);
+            } else {
+                app_log(app, COL_ACCENT, "SPI ID=%02X %02X %02X (%s) SR=0x%02X (selecione chip manualmente)",
+                        m, t, c, chip_jedec_vendor_name(m), sr);
+            }
+        }
+        break;
+    }
+
     case JOB_READ:
-        memcpy(app->buf, app->job_buf, chip->size_bytes);
-        memset(app->modified, 0, chip->size_bytes);
-        memset(app->mismatch, 0, chip->size_bytes);
-        app->stats_dirty = true;
+        if (app->buf_size == app->job_buf_size) {
+            memcpy(app->buf, app->job_buf, app->buf_size);
+            memset(app->modified, 0, app->buf_size);
+            memset(app->mismatch, 0, app->buf_size);
+            app->stats_dirty = true;
+        }
         app_log(app, COL_GREEN, "Leitura %s (%u B) concluida em %.2fs",
                 chip->name, chip->size_bytes, elapsed_s);
         break;
 
     case JOB_WRITE:
-        memset(app->modified, 0, chip->size_bytes);
-        memset(app->mismatch, 0, chip->size_bytes);
+        memset(app->modified, 0, app->buf_size);
+        memset(app->mismatch, 0, app->buf_size);
         app->stats_dirty = true;
         app_log(app, COL_GREEN, "Gravacao %s (%u B) concluida em %.2fs",
                 chip->name, chip->size_bytes, elapsed_s);
         break;
 
     case JOB_ERASE_CHIP:
-        memset(app->buf, 0xFF, chip->size_bytes);
-        memset(app->modified, 0, chip->size_bytes);
-        memset(app->mismatch, 0, chip->size_bytes);
+        memset(app->buf, 0xFF, app->buf_size);
+        memset(app->modified, 0, app->buf_size);
+        memset(app->mismatch, 0, app->buf_size);
         app->stats_dirty = true;
         app_log(app, COL_GREEN, "Chip %s apagado (0xFF) em %.2fs", chip->name, elapsed_s);
         break;
 
     case JOB_VERIFY:
-        memcpy(app->mismatch, app->job_mismatch, chip->size_bytes);
-        app->stats_dirty = true;
+        if (app->buf_size == app->job_buf_size) {
+            memcpy(app->mismatch, app->job_mismatch, app->buf_size);
+            app->stats_dirty = true;
+        }
         if (app->job_metric == 0) {
-            app_log(app, COL_GREEN, "Verify OK! %s identica ao buffer (%.2fs)", chip->name, elapsed_s);
+            app_log(app, COL_GREEN, "Verify OK! %s identico ao buffer (%.2fs)", chip->name, elapsed_s);
         } else {
             app_log(app, COL_RED, "Verify FALHOU: %u bytes diferentes (em vermelho)", app->job_metric);
         }
@@ -415,7 +511,7 @@ static void app_poll_job(AppState *app) {
 
     case JOB_BLANK:
         if (app->job_metric == 0) {
-            app_log(app, COL_GREEN, "Blank Check OK: EEPROM %s totalmente limpa (0xFF)", chip->name);
+            app_log(app, COL_GREEN, "Blank Check OK: %s totalmente limpo (0xFF)", chip->name);
         } else {
             app_log(app, COL_AMBER, "Blank Check: %u bytes diferentes de 0xFF", app->job_metric);
         }
@@ -449,7 +545,7 @@ static void SDLCALL file_dialog_cb(void *userdata, const char *const *filelist, 
 
 static void open_file_dialog(AppState *app, DialogAction action) {
     static const SDL_DialogFileFilter bin_filters[] = {
-        { "Binary EEPROM Dump (*.bin, *.eep, *.rom)", "bin;eep;rom" },
+        { "Binary Dump (*.bin, *.rom, *.eep)", "bin;rom;eep" },
         { "All files", "*" }
     };
     static const SDL_DialogFileFilter csv_filters[] = {
@@ -465,11 +561,11 @@ static void open_file_dialog(AppState *app, DialogAction action) {
     if (action == DIALOG_OPEN_BIN) {
         SDL_ShowOpenFileDialog(file_dialog_cb, dctx, app->window, bin_filters, 2, NULL, false);
     } else if (action == DIALOG_SAVE_BIN) {
-        SDL_ShowSaveFileDialog(file_dialog_cb, dctx, app->window, bin_filters, 2, "eeprom_dump.bin");
+        SDL_ShowSaveFileDialog(file_dialog_cb, dctx, app->window, bin_filters, 2, "dump.bin");
     } else if (action == DIALOG_IMPORT_CSV) {
         SDL_ShowOpenFileDialog(file_dialog_cb, dctx, app->window, csv_filters, 2, NULL, false);
     } else if (action == DIALOG_EXPORT_CSV) {
-        SDL_ShowSaveFileDialog(file_dialog_cb, dctx, app->window, csv_filters, 2, "eeprom_dump.csv");
+        SDL_ShowSaveFileDialog(file_dialog_cb, dctx, app->window, csv_filters, 2, "dump.csv");
     } else {
         free(dctx);
     }
@@ -490,35 +586,34 @@ static void app_poll_dialog(AppState *app) {
 
     if (act == DIALOG_NONE) return;
 
-    const EepromChip *chip = chip_get(app->chip_idx);
     if (act == DIALOG_OPEN_BIN) {
         uint32_t n = 0;
-        memset(app->buf, 0xFF, chip->size_bytes);
-        if (file_load_bin(path, app->buf, chip->size_bytes, &n)) {
-            memset(app->modified, 0, chip->size_bytes);
-            memset(app->mismatch, 0, chip->size_bytes);
+        memset(app->buf, 0xFF, app->buf_size);
+        if (file_load_bin(path, app->buf, app->buf_size, &n)) {
+            memset(app->modified, 0, app->buf_size);
+            memset(app->mismatch, 0, app->buf_size);
             app->stats_dirty = true;
             app_log(app, COL_GREEN, "Arquivo BIN carregado (%u B): %s", n, path);
         } else {
             app_log(app, COL_RED, "Falha ao abrir BIN: %s", path);
         }
     } else if (act == DIALOG_SAVE_BIN) {
-        if (file_save_bin(path, app->buf, chip->size_bytes)) {
-            app_log(app, COL_GREEN, "BIN salvo (%u B): %s", chip->size_bytes, path);
+        if (file_save_bin(path, app->buf, app->buf_size)) {
+            app_log(app, COL_GREEN, "BIN salvo (%u B): %s", app->buf_size, path);
         } else {
             app_log(app, COL_RED, "Falha ao salvar BIN: %s", path);
         }
     } else if (act == DIALOG_EXPORT_CSV) {
-        if (file_export_csv(path, app->buf, chip->size_bytes, app->decode_mode, app->csv_detailed)) {
+        if (file_export_csv(path, app->buf, app->buf_size, app->decode_mode, app->csv_detailed)) {
             app_log(app, COL_GREEN, "CSV exportado: %s", path);
         } else {
             app_log(app, COL_RED, "Falha ao exportar CSV: %s", path);
         }
     } else if (act == DIALOG_IMPORT_CSV) {
         uint32_t n = 0;
-        if (file_import_csv(path, app->buf, chip->size_bytes, &n)) {
+        if (file_import_csv(path, app->buf, app->buf_size, &n)) {
             memset(app->modified, 1, n);
-            memset(app->mismatch, 0, chip->size_bytes);
+            memset(app->mismatch, 0, app->buf_size);
             app->stats_dirty = true;
             app_log(app, COL_GREEN, "CSV importado (%u bytes): %s", n, path);
         } else {
@@ -530,10 +625,10 @@ static void app_poll_dialog(AppState *app) {
 /* ==================== Clipboard Helpers ==================== */
 
 static void copy_active_view_to_clipboard(AppState *app) {
-    const EepromChip *chip = chip_get(app->chip_idx);
-    uint32_t n = chip->size_bytes;
-    /* Cap clipboard export at 16KB for CSV detailed to keep memory bounded */
-    size_t cap = (size_t)n * 36 + 1024;
+    uint32_t n = app->buf_size;
+    /* Cap clipboard copy at 64 KB to keep clipboard snappy on large 512KB-16MB SPI flashes */
+    if (n > 65536u) n = 65536u;
+    size_t cap = (size_t)n * 38 + 1024;
     if (cap > 4 * 1024 * 1024) cap = 4 * 1024 * 1024;
     char *out = (char *)malloc(cap);
     if (!out) return;
@@ -547,14 +642,14 @@ static void copy_active_view_to_clipboard(AppState *app) {
                 char bin[12], asc[8];
                 format_byte_bin(v, bin, sizeof(bin));
                 format_byte_ascii_label(v, asc, sizeof(asc));
-                pos += (size_t)snprintf(out + pos, cap - pos, "0x%04X,0x%02X,%u,%s,\"%s\"\n",
+                pos += (size_t)snprintf(out + pos, cap - pos, "0x%06X,0x%02X,%u,%s,\"%s\"\n",
                                         i, v, (unsigned)v, bin, asc);
             }
         } else {
             pos += (size_t)snprintf(out + pos, cap - pos,
                                     "Offset,+0,+1,+2,+3,+4,+5,+6,+7,+8,+9,+A,+B,+C,+D,+E,+F\n");
             for (uint32_t row = 0; row < n && pos + 200 < cap; row += 16) {
-                pos += (size_t)snprintf(out + pos, cap - pos, "0x%04X", row);
+                pos += (size_t)snprintf(out + pos, cap - pos, "0x%06X", row);
                 for (uint32_t c = 0; c < 16 && row + c < n && pos + 24 < cap; c++) {
                     char tok[16];
                     format_byte(app->buf[row + c], app->decode_mode, tok, sizeof(tok));
@@ -580,14 +675,13 @@ static void copy_active_view_to_clipboard(AppState *app) {
 
     SDL_SetClipboardText(out);
     free(out);
-    app_log(app, COL_ACCENT, "Conteudo copiado para a area de transferencia!");
+    app_log(app, COL_ACCENT, "Copiado para area de transferencia (%u B)", n);
 }
 
 /* ==================== Keyboard & In-Place Editing ==================== */
 
 static void commit_edit_buffer(AppState *app, bool advance) {
     if (app->edit_len <= 0) return;
-    const EepromChip *chip = chip_get(app->chip_idx);
 
     DecodeMode eff = (app->view_mode == VIEW_HEX)
         ? (app->hex_edit_ascii ? DECODE_ASCII : DECODE_HEX)
@@ -595,30 +689,19 @@ static void commit_edit_buffer(AppState *app, bool advance) {
 
     unsigned long val = 0;
     bool valid = false;
-
-    if (eff == DECODE_HEX) {
-        val = strtoul(app->edit_buf, NULL, 16);
-        valid = (val <= 255ul);
-    } else if (eff == DECODE_DEC) {
-        val = strtoul(app->edit_buf, NULL, 10);
-        valid = (val <= 255ul);
-    } else if (eff == DECODE_BIN) {
-        val = strtoul(app->edit_buf, NULL, 2);
-        valid = (val <= 255ul);
-    }
+    if (eff == DECODE_HEX)      { val = strtoul(app->edit_buf, NULL, 16); valid = (val <= 255ul); }
+    else if (eff == DECODE_DEC) { val = strtoul(app->edit_buf, NULL, 10); valid = (val <= 255ul); }
+    else if (eff == DECODE_BIN) { val = strtoul(app->edit_buf, NULL, 2);  valid = (val <= 255ul); }
 
     if (valid) {
         app_set_byte(app, app->selected, (uint8_t)val);
-        if (advance && app->selected + 1 < chip->size_bytes) {
-            app->selected++;
-        }
+        if (advance && app->selected + 1 < app->buf_size) app->selected++;
     }
     app_clear_edit(app);
 }
 
 static void handle_text_input(AppState *app, const char *text) {
     if (!text || !text[0] || app->job_running) return;
-    const EepromChip *chip = chip_get(app->chip_idx);
     unsigned char ch = (unsigned char)text[0];
 
     DecodeMode eff = (app->view_mode == VIEW_HEX)
@@ -628,7 +711,7 @@ static void handle_text_input(AppState *app, const char *text) {
     if (eff == DECODE_ASCII) {
         if (ch >= 0x20 && ch <= 0x7E) {
             app_set_byte(app, app->selected, (uint8_t)ch);
-            if (app->selected + 1 < chip->size_bytes) app->selected++;
+            if (app->selected + 1 < app->buf_size) app->selected++;
         }
         return;
     }
@@ -639,9 +722,7 @@ static void handle_text_input(AppState *app, const char *text) {
                 app->edit_buf[app->edit_len++] = (char)toupper(ch);
                 app->edit_buf[app->edit_len] = '\0';
             }
-            if (app->edit_len == 2) {
-                commit_edit_buffer(app, true);
-            }
+            if (app->edit_len == 2) commit_edit_buffer(app, true);
         }
     } else if (eff == DECODE_DEC) {
         if (isdigit(ch)) {
@@ -651,7 +732,6 @@ static void handle_text_input(AppState *app, const char *text) {
             }
             unsigned long v = strtoul(app->edit_buf, NULL, 10);
             if (v > 255ul) {
-                /* Start fresh with just this digit */
                 app->edit_buf[0] = (char)ch;
                 app->edit_buf[1] = '\0';
                 app->edit_len = 1;
@@ -665,18 +745,14 @@ static void handle_text_input(AppState *app, const char *text) {
                 app->edit_buf[app->edit_len++] = (char)ch;
                 app->edit_buf[app->edit_len] = '\0';
             }
-            if (app->edit_len == 8) {
-                commit_edit_buffer(app, true);
-            }
+            if (app->edit_len == 8) commit_edit_buffer(app, true);
         }
     }
 }
 
 static void handle_keydown(AppState *app, SDL_Keycode key) {
-    const EepromChip *chip = chip_get(app->chip_idx);
     uint32_t bpr = view_bytes_per_row(app);
 
-    /* Quick Function keys for View & Decode switching */
     if (key == SDLK_F1) { app->view_mode = VIEW_HEX;   app_clear_edit(app); return; }
     if (key == SDLK_F2) { app->view_mode = VIEW_TEXT;  app_clear_edit(app); return; }
     if (key == SDLK_F3) { app->view_mode = VIEW_CSV;   app_clear_edit(app); return; }
@@ -686,24 +762,15 @@ static void handle_keydown(AppState *app, SDL_Keycode key) {
     if (key == SDLK_F7) { app->decode_mode = DECODE_BIN;   app_clear_edit(app); return; }
     if (key == SDLK_F8) { app->decode_mode = DECODE_DEC;   app_clear_edit(app); return; }
 
-    if (key == SDLK_ESCAPE) {
-        app_clear_edit(app);
-        return;
-    }
+    if (key == SDLK_ESCAPE) { app_clear_edit(app); return; }
     if (key == SDLK_BACKSPACE) {
-        if (app->edit_len > 0) {
-            app->edit_buf[--app->edit_len] = '\0';
-        } else if (app->selected > 0) {
-            app->selected--;
-        }
+        if (app->edit_len > 0) app->edit_buf[--app->edit_len] = '\0';
+        else if (app->selected > 0) app->selected--;
         return;
     }
     if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
-        if (app->edit_len > 0) {
-            commit_edit_buffer(app, true);
-        } else if (app->selected + 1 < chip->size_bytes) {
-            app->selected++;
-        }
+        if (app->edit_len > 0) commit_edit_buffer(app, true);
+        else if (app->selected + 1 < app->buf_size) app->selected++;
         return;
     }
     if (key == SDLK_TAB) {
@@ -712,7 +779,7 @@ static void handle_keydown(AppState *app, SDL_Keycode key) {
             app_clear_edit(app);
         } else {
             commit_edit_buffer(app, false);
-            if (app->selected + 1 < chip->size_bytes) app->selected++;
+            if (app->selected + 1 < app->buf_size) app->selected++;
         }
         return;
     }
@@ -723,7 +790,7 @@ static void handle_keydown(AppState *app, SDL_Keycode key) {
         app_ensure_selected_visible(app, 18.0f);
     } else if (key == SDLK_RIGHT) {
         commit_edit_buffer(app, false);
-        if (app->selected + 1 < chip->size_bytes) app->selected++;
+        if (app->selected + 1 < app->buf_size) app->selected++;
         app_ensure_selected_visible(app, 18.0f);
     } else if (key == SDLK_UP) {
         commit_edit_buffer(app, false);
@@ -732,8 +799,8 @@ static void handle_keydown(AppState *app, SDL_Keycode key) {
         app_ensure_selected_visible(app, 18.0f);
     } else if (key == SDLK_DOWN) {
         commit_edit_buffer(app, false);
-        if (app->selected + bpr < chip->size_bytes) app->selected += bpr;
-        else app->selected = chip->size_bytes - 1;
+        if (app->selected + bpr < app->buf_size) app->selected += bpr;
+        else app->selected = app->buf_size - 1;
         app_ensure_selected_visible(app, 18.0f);
     } else if (key == SDLK_PAGEUP) {
         commit_edit_buffer(app, false);
@@ -743,7 +810,7 @@ static void handle_keydown(AppState *app, SDL_Keycode key) {
     } else if (key == SDLK_PAGEDOWN) {
         commit_edit_buffer(app, false);
         uint32_t jump = bpr * 12u;
-        app->selected = (app->selected + jump < chip->size_bytes) ? (app->selected + jump) : (chip->size_bytes - 1);
+        app->selected = (app->selected + jump < app->buf_size) ? (app->selected + jump) : (app->buf_size - 1);
         app_ensure_selected_visible(app, 18.0f);
     } else if (key == SDLK_HOME) {
         commit_edit_buffer(app, false);
@@ -751,12 +818,12 @@ static void handle_keydown(AppState *app, SDL_Keycode key) {
         app->scroll_row = 0.0f;
     } else if (key == SDLK_END) {
         commit_edit_buffer(app, false);
-        app->selected = chip->size_bytes - 1;
+        app->selected = app->buf_size - 1;
         app_ensure_selected_visible(app, 18.0f);
     }
 }
 
-/* ==================== Scrollbar Widget ==================== */
+/* ==================== Scrollbar & Cell Color Helpers ==================== */
 
 static void draw_scrollbar(AppState *app, SDL_FRect track, float total_rows, float visible_rows,
                            float mx, float my, bool mouse_down, bool mouse_clicked) {
@@ -769,7 +836,6 @@ static void draw_scrollbar(AppState *app, SDL_FRect track, float total_rows, flo
     app->max_scroll_row = max_scroll;
     if (app->scroll_row > max_scroll) app->scroll_row = max_scroll;
     if (app->scroll_row < 0.0f) app->scroll_row = 0.0f;
-
     if (max_scroll <= 0.0f) return;
 
     float thumb_h = track.h * (visible_rows / total_rows);
@@ -801,8 +867,7 @@ static void draw_scrollbar(AppState *app, SDL_FRect track, float total_rows, flo
         app->scroll_row = f * max_scroll;
     }
 
-    SDL_Color col = (app->dragging_scroll || hover) ? COL_ACCENT : COL_BTN_HOVER;
-    ui_fill_rect(ui, thumb, col);
+    ui_fill_rect(ui, thumb, (app->dragging_scroll || hover) ? COL_ACCENT : COL_BTN_HOVER);
 }
 
 static SDL_Color byte_cell_bg(const AppState *app, uint32_t idx, bool is_sel, bool is_hover) {
@@ -828,12 +893,10 @@ static SDL_Color byte_text_color(const AppState *app, uint32_t idx, bool is_sel)
 
 /* ==================== 4 Main View Renderers ==================== */
 
-/* VIEW 1: Classic CH341 Hex + ASCII Editor */
 static void render_view_hex(AppState *app, SDL_FRect area, float mx, float my,
                             bool mouse_down, bool mouse_clicked) {
     UiCtx *ui = app->ui;
-    const EepromChip *chip = chip_get(app->chip_idx);
-    uint32_t total_rows = (chip->size_bytes + 15u) / 16u;
+    uint32_t total_rows = (app->buf_size + 15u) / 16u;
 
     SDL_FRect hdr = { area.x, area.y, area.w - 14.0f, 28.0f };
     ui_fill_rect(ui, hdr, COL_HEADER);
@@ -873,8 +936,7 @@ static void render_view_hex(AppState *app, SDL_FRect area, float mx, float my,
         float ry = body.y + (float)r * row_h;
 
         if (row_idx % 2 == 1) {
-            SDL_FRect band = { body.x, ry, body.w, row_h };
-            ui_fill_rect(ui, band, COL_SURFACE);
+            ui_fill_rect(ui, (SDL_FRect){ body.x, ry, body.w, row_h }, COL_SURFACE);
         }
 
         char off_str[12];
@@ -883,7 +945,7 @@ static void render_view_hex(AppState *app, SDL_FRect area, float mx, float my,
 
         for (uint32_t c = 0; c < 16; c++) {
             uint32_t idx = row_idx * 16u + c;
-            if (idx >= chip->size_bytes) break;
+            if (idx >= app->buf_size) break;
 
             float cx = hex_x + (float)c * col_step + (c >= 8 ? 10.0f : 0.0f);
             SDL_FRect hr = { cx - 3.0f, ry + 1.0f, cw * 2.0f + 6.0f, row_h - 2.0f };
@@ -893,15 +955,8 @@ static void render_view_hex(AppState *app, SDL_FRect area, float mx, float my,
             bool hover_h = ui_point_in_rect(mx, my, hr);
             bool hover_a = ui_point_in_rect(mx, my, ar);
 
-            if (mouse_clicked && hover_h) {
-                app->selected = idx;
-                app->hex_edit_ascii = false;
-                app_clear_edit(app);
-            } else if (mouse_clicked && hover_a) {
-                app->selected = idx;
-                app->hex_edit_ascii = true;
-                app_clear_edit(app);
-            }
+            if (mouse_clicked && hover_h) { app->selected = idx; app->hex_edit_ascii = false; app_clear_edit(app); }
+            else if (mouse_clicked && hover_a) { app->selected = idx; app->hex_edit_ascii = true; app_clear_edit(app); }
 
             if (is_sel || hover_h || app->modified[idx] || app->mismatch[idx]) {
                 SDL_Color bg = is_sel ? (app->hex_edit_ascii ? COL_CELL_HOVER : COL_CELL_SEL)
@@ -919,7 +974,6 @@ static void render_view_hex(AppState *app, SDL_FRect area, float mx, float my,
             }
             ui_mono_text(ui, cx, ry + 4.0f, htxt, byte_text_color(app, idx, is_sel), false);
 
-            /* ASCII cell */
             if (is_sel || hover_a || app->mismatch[idx]) {
                 SDL_Color abg = is_sel ? (app->hex_edit_ascii ? COL_CELL_SEL : COL_CELL_HOVER)
                               : (app->mismatch[idx] ? COL_CELL_ERR : COL_CELL_HOVER);
@@ -928,8 +982,7 @@ static void render_view_hex(AppState *app, SDL_FRect area, float mx, float my,
             }
             uint8_t v = app->buf[idx];
             char ac[2] = { (v >= 0x20 && v <= 0x7E) ? (char)v : '.', '\0' };
-            SDL_Color ac_col = (v >= 0x20 && v <= 0x7E) ? COL_GREEN : COL_TEXT_MUTED;
-            if (is_sel) ac_col = COL_TEXT;
+            SDL_Color ac_col = is_sel ? COL_TEXT : ((v >= 0x20 && v <= 0x7E) ? COL_GREEN : COL_TEXT_MUTED);
             ui_mono_text(ui, ar.x + 1.0f, ry + 4.0f, ac, ac_col, false);
         }
     }
@@ -937,13 +990,11 @@ static void render_view_hex(AppState *app, SDL_FRect area, float mx, float my,
     SDL_SetRenderClipRect(app->ren, NULL);
 }
 
-/* VIEW 2: Modo Texto (Continuous stream in ASCII / HEX / BIN / DEC) */
 static void render_view_text(AppState *app, SDL_FRect area, float mx, float my,
                              bool mouse_down, bool mouse_clicked) {
     UiCtx *ui = app->ui;
-    const EepromChip *chip = chip_get(app->chip_idx);
     uint32_t bpr = view_bytes_per_row(app);
-    uint32_t total_rows = (chip->size_bytes + bpr - 1u) / bpr;
+    uint32_t total_rows = (app->buf_size + bpr - 1u) / bpr;
 
     SDL_FRect hdr = { area.x, area.y, area.w - 14.0f, 28.0f };
     ui_fill_rect(ui, hdr, COL_HEADER);
@@ -973,7 +1024,6 @@ static void render_view_text(AppState *app, SDL_FRect area, float mx, float my,
 
     float gutter_w = cw * 9.5f;
     float data_x = body.x + gutter_w + 10.0f;
-
     float token_w = cw * 1.15f;
     if (app->decode_mode == DECODE_HEX) token_w = cw * 3.0f;
     else if (app->decode_mode == DECODE_DEC) token_w = cw * 4.0f;
@@ -984,28 +1034,23 @@ static void render_view_text(AppState *app, SDL_FRect area, float mx, float my,
         if (row_idx >= total_rows) break;
         float ry = body.y + (float)r * row_h;
 
-        SDL_FRect gut = { body.x, ry, gutter_w, row_h };
-        ui_fill_rect(ui, gut, COL_HEADER);
+        ui_fill_rect(ui, (SDL_FRect){ body.x, ry, gutter_w, row_h }, COL_HEADER);
         ui_vline(ui, body.x + gutter_w, ry, ry + row_h, COL_BORDER);
 
         char lno[16];
-        snprintf(lno, sizeof(lno), "%05X", row_idx * bpr);
-        ui_mono_text(ui, body.x + 10.0f, ry + 4.0f, lno, COL_TEXT_MUTED, false);
+        snprintf(lno, sizeof(lno), "%06X", row_idx * bpr);
+        ui_mono_text(ui, body.x + 8.0f, ry + 4.0f, lno, COL_TEXT_MUTED, false);
 
         for (uint32_t c = 0; c < bpr; c++) {
             uint32_t idx = row_idx * bpr + c;
-            if (idx >= chip->size_bytes) break;
+            if (idx >= app->buf_size) break;
 
             float tx = data_x + (float)c * token_w;
             SDL_FRect tr = { tx - 2.0f, ry + 1.0f, token_w, row_h - 2.0f };
             bool is_sel = (idx == app->selected);
             bool hover = ui_point_in_rect(mx, my, tr);
 
-            if (mouse_clicked && hover) {
-                app->selected = idx;
-                app_clear_edit(app);
-            }
-
+            if (mouse_clicked && hover) { app->selected = idx; app_clear_edit(app); }
             if (is_sel || hover || app->modified[idx] || app->mismatch[idx]) {
                 SDL_Color bg = is_sel ? COL_CELL_SEL
                              : (app->mismatch[idx] ? COL_CELL_ERR
@@ -1031,13 +1076,11 @@ static void render_view_text(AppState *app, SDL_FRect area, float mx, float my,
     SDL_SetRenderClipRect(app->ren, NULL);
 }
 
-/* VIEW 3: Modo CSV (Detalhado: Offset,Hex,Dec,Bin,ASCII  OR  Matriz 16 cols) */
 static void render_view_csv(AppState *app, SDL_FRect area, float mx, float my,
                             bool mouse_down, bool mouse_clicked) {
     UiCtx *ui = app->ui;
-    const EepromChip *chip = chip_get(app->chip_idx);
     uint32_t bpr = app->csv_detailed ? 1u : 16u;
-    uint32_t total_rows = (chip->size_bytes + bpr - 1u) / bpr;
+    uint32_t total_rows = (app->buf_size + bpr - 1u) / bpr;
 
     float cw = ui_mono_char_w(ui, false);
     float lh = ui_mono_line_h(ui, false);
@@ -1049,7 +1092,7 @@ static void render_view_csv(AppState *app, SDL_FRect area, float mx, float my,
 
     if (app->csv_detailed) {
         ui_mono_text(ui, area.x + 14.0f, area.y + 6.0f,
-                     "Offset   , Hex    , Dec   , Bin        , ASCII   |  CSV Linha Completa",
+                     "Offset     , Hex    , Dec   , Bin        , ASCII   |  CSV Linha Completa",
                      COL_ACCENT, false);
     } else {
         char head[128];
@@ -1083,10 +1126,7 @@ static void render_view_csv(AppState *app, SDL_FRect area, float mx, float my,
             bool is_sel = (idx == app->selected);
             bool hover = ui_point_in_rect(mx, my, rr);
 
-            if (mouse_clicked && hover) {
-                app->selected = idx;
-                app_clear_edit(app);
-            }
+            if (mouse_clicked && hover) { app->selected = idx; app_clear_edit(app); }
 
             SDL_Color bg = is_sel ? COL_CELL_SEL
                          : (app->mismatch[idx] ? COL_CELL_ERR
@@ -1099,16 +1139,16 @@ static void render_view_csv(AppState *app, SDL_FRect area, float mx, float my,
             format_byte_bin(v, bin, sizeof(bin));
             format_byte_ascii_label(v, asc, sizeof(asc));
 
-            char col_off[16], col_hex[16], col_dec[16], col_bin[16], col_asc[16], raw_csv[64];
-            snprintf(col_off, sizeof(col_off), "0x%04X", idx);
+            char col_off[16], col_hex[16], col_dec[16], col_bin[16], col_asc[16], raw_csv[72];
+            snprintf(col_off, sizeof(col_off), "0x%06X", idx);
             snprintf(col_hex, sizeof(col_hex), "0x%02X", v);
             snprintf(col_dec, sizeof(col_dec), "%3u", (unsigned)v);
             snprintf(col_bin, sizeof(col_bin), "%s", bin);
             snprintf(col_asc, sizeof(col_asc), "\"%s\"", asc);
-            snprintf(raw_csv, sizeof(raw_csv), "0x%04X,0x%02X,%u,%s,\"%s\"", idx, v, (unsigned)v, bin, asc);
+            snprintf(raw_csv, sizeof(raw_csv), "0x%06X,0x%02X,%u,%s,\"%s\"", idx, v, (unsigned)v, bin, asc);
 
             float x = body.x + 14.0f;
-            ui_mono_text(ui, x, ry + 3.0f, col_off, COL_TEXT_DIM, false); x += cw * 10.0f;
+            ui_mono_text(ui, x, ry + 3.0f, col_off, COL_TEXT_DIM, false); x += cw * 12.0f;
             ui_mono_text(ui, x, ry + 3.0f, col_hex,
                          app->decode_mode == DECODE_HEX ? COL_ACCENT : COL_TEXT, false); x += cw * 9.0f;
             ui_mono_text(ui, x, ry + 3.0f, col_dec,
@@ -1121,15 +1161,14 @@ static void render_view_csv(AppState *app, SDL_FRect area, float mx, float my,
         } else {
             uint32_t base = row_idx * 16u;
             if (row_idx % 2 == 1) {
-                SDL_FRect band = { body.x, ry, body.w, row_h };
-                ui_fill_rect(ui, band, COL_SURFACE);
+                ui_fill_rect(ui, (SDL_FRect){ body.x, ry, body.w, row_h }, COL_SURFACE);
             }
 
-            char off[12];
-            snprintf(off, sizeof(off), "0x%04X", base);
-            float x = body.x + 10.0f;
+            char off[14];
+            snprintf(off, sizeof(off), "0x%06X", base);
+            float x = body.x + 8.0f;
             ui_mono_text(ui, x, ry + 3.0f, off, COL_TEXT_DIM, true);
-            x += ui_mono_char_w(ui, true) * 7.5f;
+            x += ui_mono_char_w(ui, true) * 9.2f;
 
             bool use_small = (app->decode_mode == DECODE_BIN);
             float scw = ui_mono_char_w(ui, use_small);
@@ -1139,22 +1178,17 @@ static void render_view_csv(AppState *app, SDL_FRect area, float mx, float my,
 
             for (uint32_t c = 0; c < 16; c++) {
                 uint32_t idx = base + c;
-                if (idx >= chip->size_bytes) break;
+                if (idx >= app->buf_size) break;
                 float cx = x + (float)c * step;
                 SDL_FRect cr = { cx - 2.0f, ry + 1.0f, step - 2.0f, row_h - 2.0f };
                 bool is_sel = (idx == app->selected);
                 bool hover = ui_point_in_rect(mx, my, cr);
-                if (mouse_clicked && hover) {
-                    app->selected = idx;
-                    app_clear_edit(app);
-                }
+                if (mouse_clicked && hover) { app->selected = idx; app_clear_edit(app); }
                 if (is_sel || hover || app->modified[idx] || app->mismatch[idx]) {
                     ui_fill_rect(ui, cr, byte_cell_bg(app, idx, is_sel, hover));
                     if (is_sel) ui_stroke_rect(ui, cr, COL_ACCENT);
                 }
-
-                char tok[16];
-                char out[20];
+                char tok[16], out[20];
                 format_byte(app->buf[idx], app->decode_mode, tok, sizeof(tok));
                 snprintf(out, sizeof(out), ",%s", tok);
                 ui_mono_text(ui, cx, ry + 3.0f, out, byte_text_color(app, idx, is_sel), use_small);
@@ -1165,21 +1199,18 @@ static void render_view_csv(AppState *app, SDL_FRect area, float mx, float my,
     SDL_SetRenderClipRect(app->ren, NULL);
 }
 
-/* VIEW 4: Modo Array em Celulas (Spreadsheet / Matrix Grid) */
 static void render_view_cells(AppState *app, SDL_FRect area, float mx, float my,
                               bool mouse_down, bool mouse_clicked) {
     UiCtx *ui = app->ui;
-    const EepromChip *chip = chip_get(app->chip_idx);
     uint32_t cols = (app->decode_mode == DECODE_BIN) ? 8u : 16u;
-    uint32_t total_rows = (chip->size_bytes + cols - 1u) / cols;
+    uint32_t total_rows = (app->buf_size + cols - 1u) / cols;
 
-    float gutter_w = 64.0f;
+    float gutter_w = 72.0f;
     float grid_w = area.w - 14.0f - gutter_w - 12.0f;
     float cell_w = floorf(grid_w / (float)cols);
     if (cell_w < 38.0f) cell_w = 38.0f;
     float cell_h = 44.0f;
 
-    /* Column header row */
     SDL_FRect hdr = { area.x, area.y, area.w - 14.0f, 28.0f };
     ui_fill_rect(ui, hdr, COL_HEADER);
     ui_hline(ui, area.x, area.x + area.w, area.y + 28.0f, COL_BORDER);
@@ -1208,47 +1239,37 @@ static void render_view_cells(AppState *app, SDL_FRect area, float mx, float my,
         if (row_idx >= total_rows) break;
         float ry = body.y + (float)r * cell_h;
 
-        /* Row header */
         SDL_FRect rh = { body.x + 2.0f, ry + 2.0f, gutter_w - 6.0f, cell_h - 4.0f };
         ui_fill_rect(ui, rh, COL_HEADER);
         ui_stroke_rect(ui, rh, COL_BORDER);
         char rlbl[12];
-        snprintf(rlbl, sizeof(rlbl), "0x%04X", row_idx * cols);
+        snprintf(rlbl, sizeof(rlbl), "%06X", row_idx * cols);
         ui_mono_text_centered(ui, rh, rlbl, COL_TEXT_DIM, true);
 
         for (uint32_t c = 0; c < cols; c++) {
             uint32_t idx = row_idx * cols + c;
-            if (idx >= chip->size_bytes) break;
+            if (idx >= app->buf_size) break;
 
             SDL_FRect cell = {
                 body.x + gutter_w + (float)c * cell_w + 2.0f,
-                ry + 2.0f,
-                cell_w - 4.0f,
-                cell_h - 4.0f
+                ry + 2.0f, cell_w - 4.0f, cell_h - 4.0f
             };
             bool is_sel = (idx == app->selected);
             bool hover = ui_point_in_rect(mx, my, cell);
 
-            if (mouse_clicked && hover) {
-                app->selected = idx;
-                app_clear_edit(app);
-            }
+            if (mouse_clicked && hover) { app->selected = idx; app_clear_edit(app); }
 
             ui_fill_rect(ui, cell, byte_cell_bg(app, idx, is_sel, hover));
             ui_stroke_rect(ui, cell, is_sel ? COL_ACCENT : (hover ? COL_BORDER_HI : COL_BORDER));
 
-            /* Subtle cell index in top-left corner */
             char idxs[10];
-            snprintf(idxs, sizeof(idxs), "%X", idx);
+            snprintf(idxs, sizeof(idxs), "%X", idx & 0xFFFFu);
             ui_mono_text(ui, cell.x + 4.0f, cell.y + 2.0f, idxs, COL_TEXT_MUTED, true);
 
-            /* Modified indicator dot in top-right */
             if (app->modified[idx]) {
-                SDL_FRect dot = { cell.x + cell.w - 7.0f, cell.y + 4.0f, 4.0f, 4.0f };
-                ui_fill_rect(ui, dot, COL_AMBER);
+                ui_fill_rect(ui, (SDL_FRect){ cell.x + cell.w - 7.0f, cell.y + 4.0f, 4.0f, 4.0f }, COL_AMBER);
             }
 
-            /* Decoded value centered in lower body of cell */
             char val_str[16];
             if (is_sel && app->edit_len > 0) {
                 snprintf(val_str, sizeof(val_str), "%s_", app->edit_buf);
@@ -1270,20 +1291,20 @@ static void render_sidebar(AppState *app, SDL_FRect side, float mx, float my, bo
     UiCtx *ui = app->ui;
     const EepromChip *chip = chip_get(app->chip_idx);
     uint32_t sel = app->selected;
-    if (sel >= chip->size_bytes) sel = 0;
+    if (sel >= app->buf_size) sel = 0;
     uint8_t v = app->buf[sel];
 
     float y = side.y;
     float w = side.w;
 
-    /* Card 1: Byte Inspector + Interactive 8-bit Toggles */
-    float c1_h = 228.0f;
+    /* Card 1: Byte Inspector + Clickable 8-bit toggles */
+    float c1_h = 226.0f;
     SDL_FRect c1 = { side.x, y, w, c1_h };
     ui_card_begin(ui, c1, "Inspetor de Byte (Multi-Decode)");
 
     char line[80];
     float cy = c1.y + 34.0f;
-    snprintf(line, sizeof(line), "Offset: 0x%04X (%u)", sel, sel);
+    snprintf(line, sizeof(line), "Offset: 0x%06X (%u)", sel, sel);
     ui_mono_text(ui, c1.x + 10.0f, cy, line, COL_ACCENT, false);
     cy += 22.0f;
 
@@ -1303,7 +1324,6 @@ static void render_sidebar(AppState *app, SDL_FRect side, float mx, float my, bo
     ui_mono_text(ui, c1.x + 10.0f, cy, line, COL_PURPLE, false);
     cy += 22.0f;
 
-    /* Interactive 8-bit toggle boxes (click any bit to flip it!) */
     ui_label(ui, c1.x + 10.0f, cy, "Bits (clique para alternar b7..b0):", COL_TEXT_DIM, 0);
     cy += 18.0f;
     float bw = (w - 20.0f - 7.0f * 4.0f) / 8.0f;
@@ -1326,13 +1346,13 @@ static void render_sidebar(AppState *app, SDL_FRect side, float mx, float my, bo
         ui_mono_text_centered(ui, (SDL_FRect){ br.x, br.y + 13.0f, br.w, 18.0f }, bval,
                               bit_on ? COL_TEXT : COL_TEXT_DIM, false);
     }
-    cy += 40.0f;
+    cy += 38.0f;
 
-    uint16_t u16 = (sel + 1 < chip->size_bytes)
+    uint16_t u16 = (sel + 1 < app->buf_size)
         ? (uint16_t)(app->buf[sel] | ((uint16_t)app->buf[sel + 1] << 8))
         : (uint16_t)app->buf[sel];
     uint32_t u32 = 0;
-    for (uint32_t k = 0; k < 4 && sel + k < chip->size_bytes; k++) {
+    for (uint32_t k = 0; k < 4 && sel + k < app->buf_size; k++) {
         u32 |= ((uint32_t)app->buf[sel + k] << (8u * k));
     }
     snprintf(line, sizeof(line), "u16LE: %5u | u32LE: 0x%08X", u16, u32);
@@ -1346,12 +1366,21 @@ static void render_sidebar(AppState *app, SDL_FRect side, float mx, float my, bo
     ui_card_begin(ui, c2, "Chip & Integridade");
     cy = c2.y + 34.0f;
 
-    snprintf(line, sizeof(line), "Chip: %s  (%u B / Pag %uB)", chip->name, chip->size_bytes, chip->page_size);
+    char sz_str[20];
+    format_size_human(chip->size_bytes, sz_str, sizeof(sz_str));
+    snprintf(line, sizeof(line), "Chip: %s (%s / Pag %uB)", chip->name, sz_str, chip->page_size);
     ui_mono_text(ui, c2.x + 10.0f, cy, line, COL_TEXT, true); cy += 18.0f;
 
-    snprintf(line, sizeof(line), "I2C:  0x%02X  (Enderec. %u byte%s)",
-             app->i2c_addr, chip->addr_bytes, chip->addr_bytes > 1 ? "s" : "");
-    ui_mono_text(ui, c2.x + 10.0f, cy, line, COL_TEXT_DIM, true); cy += 18.0f;
+    if (app->bus_mode == BUS_SPI) {
+        snprintf(line, sizeof(line), "Modo: SPI 3-Fios (%uB addr, %s)",
+                 chip->addr_bytes, chip->voltage_3v3 ? "3.3V!" : "5V/3.3V");
+        ui_mono_text(ui, c2.x + 10.0f, cy, line, chip->voltage_3v3 ? COL_AMBER : COL_TEXT_DIM, true);
+    } else {
+        snprintf(line, sizeof(line), "I2C:  0x%02X (%u byte%s addr)",
+                 app->i2c_addr, chip->addr_bytes, chip->addr_bytes > 1 ? "s" : "");
+        ui_mono_text(ui, c2.x + 10.0f, cy, line, COL_TEXT_DIM, true);
+    }
+    cy += 18.0f;
 
     snprintf(line, sizeof(line), "CRC32: 0x%08X   SUM16: 0x%04X", app->crc32, app->sum16);
     ui_mono_text(ui, c2.x + 10.0f, cy, line, COL_GREEN, true); cy += 18.0f;
@@ -1362,7 +1391,16 @@ static void render_sidebar(AppState *app, SDL_FRect side, float mx, float my, bo
                  app->mismatch_count > 0 ? COL_RED : (app->modified_count > 0 ? COL_AMBER : COL_TEXT_DIM), true);
     cy += 18.0f;
 
-    if (app->scanned_count > 0) {
+    if (app->bus_mode == BUS_SPI) {
+        if (app->has_jedec) {
+            snprintf(line, sizeof(line), "JEDEC: %02X %02X %02X (%s) SR:%02X",
+                     app->last_jedec.mfr, app->last_jedec.type, app->last_jedec.cap,
+                     chip_jedec_vendor_name(app->last_jedec.mfr), app->last_jedec.status_reg);
+            ui_mono_text(ui, c2.x + 10.0f, cy, line, COL_ACCENT, true);
+        } else {
+            ui_mono_text(ui, c2.x + 10.0f, cy, "SPI: clique em 'Detectar ID'", COL_TEXT_MUTED, true);
+        }
+    } else if (app->scanned_count > 0) {
         char scan_txt[64] = "Bus: ";
         for (int i = 0; i < app->scanned_count && i < 6; i++) {
             char a[8];
@@ -1376,21 +1414,31 @@ static void render_sidebar(AppState *app, SDL_FRect side, float mx, float my, bo
 
     y += c2_h + 8.0f;
 
-    /* Card 3: Digispark Wiring Quick Reference */
-    float c3_h = 112.0f;
+    /* Card 3: Context-Aware Pinout Reference (I2C vs SPI 3.3V!) */
+    float c3_h = 128.0f;
     SDL_FRect c3 = { side.x, y, w, c3_h };
-    ui_card_begin(ui, c3, "Pinagem Digispark <-> 24Cxx");
-    cy = c3.y + 34.0f;
-    ui_mono_text(ui, c3.x + 10.0f, cy, "P0 (PB0) -> Pino 5 SDA (+4.7k VCC)", COL_GREEN, true); cy += 17.0f;
-    ui_mono_text(ui, c3.x + 10.0f, cy, "P2 (PB2) -> Pino 6 SCL (+4.7k VCC)", COL_ACCENT, true); cy += 17.0f;
-    ui_mono_text(ui, c3.x + 10.0f, cy, "5V / GND -> Pino 8 VCC / Pino 4 GND", COL_TEXT_DIM, true); cy += 17.0f;
-    ui_mono_text(ui, c3.x + 10.0f, cy, "A0,A1,A2,WP (1,2,3,7) -> GND (0x50)", COL_AMBER, true);
+    if (app->bus_mode == BUS_SPI) {
+        ui_card_begin(ui, c3, "Pinagem SPI 3-Fios (MX25L4005 3.3V!)");
+        cy = c3.y + 33.0f;
+        ui_mono_text(ui, c3.x + 10.0f, cy, "P0 -> SI(5), [1k]->SO(2) +4.7k->3.3V", COL_GREEN, true); cy += 17.0f;
+        ui_mono_text(ui, c3.x + 10.0f, cy, "P2 -> CLK(6)             +4.7k->3.3V", COL_ACCENT, true); cy += 17.0f;
+        ui_mono_text(ui, c3.x + 10.0f, cy, "P1 -> [1k/2k div] -> /CS(1) (3.3V)", COL_PURPLE, true); cy += 17.0f;
+        ui_mono_text(ui, c3.x + 10.0f, cy, "VCC(8),/WP(3),/HOLD(7) -> 3.3V ONLY!", COL_RED, true); cy += 17.0f;
+        ui_mono_text(ui, c3.x + 10.0f, cy, "GND(4) -> GND comum (Digispark+3.3V)", COL_TEXT_DIM, true);
+    } else {
+        ui_card_begin(ui, c3, "Pinagem I2C (Digispark <-> 24Cxx)");
+        cy = c3.y + 34.0f;
+        ui_mono_text(ui, c3.x + 10.0f, cy, "P0 (PB0) -> Pino 5 SDA (+4.7k 5V)", COL_GREEN, true); cy += 18.0f;
+        ui_mono_text(ui, c3.x + 10.0f, cy, "P2 (PB2) -> Pino 6 SCL (+4.7k 5V)", COL_ACCENT, true); cy += 18.0f;
+        ui_mono_text(ui, c3.x + 10.0f, cy, "5V / GND -> Pino 8 VCC / Pino 4 GND", COL_TEXT_DIM, true); cy += 18.0f;
+        ui_mono_text(ui, c3.x + 10.0f, cy, "A0,A1,A2,WP (1,2,3,7) -> GND (0x50)", COL_AMBER, true);
+    }
 
     y += c3_h + 8.0f;
 
-    /* Card 4: Activity Log (takes remaining height) */
+    /* Card 4: Activity Log */
     float rem_h = (side.y + side.h) - y;
-    if (rem_h >= 80.0f) {
+    if (rem_h >= 72.0f) {
         SDL_FRect c4 = { side.x, y, w, rem_h };
         ui_card_begin(ui, c4, "Log de Atividade");
 
@@ -1430,15 +1478,15 @@ int main(int argc, char **argv) {
     if (!app) return 1;
 
     app->window = SDL_CreateWindow(
-        "ATtiny85 EEPROM Programmer — CH341-Style (SDL3 / C)",
-        1360, 840,
+        "ATtiny85 EEPROM & SPI Flash Programmer — CH341-Style (SDL3 / C)",
+        1380, 860,
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
     );
     if (!app->window) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         return 1;
     }
-    SDL_SetWindowMinimumSize(app->window, 1080, 680);
+    SDL_SetWindowMinimumSize(app->window, 1120, 700);
 
     app->ren = SDL_CreateRenderer(app->window, NULL);
     if (!app->ren) {
@@ -1452,17 +1500,17 @@ int main(int argc, char **argv) {
     app->job_mutex = SDL_CreateMutex();
     app->dlg_mutex = SDL_CreateMutex();
 
-    /* Defaults: 24C02 (256B), I2C 0x50, Hex view, Hex decode, demo data ready */
-    app->chip_idx = 1; /* 24C02 */
     app->i2c_addr = 0x50;
     app->view_mode = VIEW_HEX;
     app->decode_mode = DECODE_HEX;
     app->csv_detailed = true;
 
-    fill_demo_buffer(app->buf, chip_get(app->chip_idx)->size_bytes, chip_get(app->chip_idx));
+    /* Start on I2C 24C02 (user can toggle to SPI MX25L4005 in 1 click!) */
+    app_select_chip(app, 1, false);
+    fill_demo_buffer(app->buf, app->buf_size, chip_get(app->chip_idx));
     app->stats_dirty = true;
 
-    app_log(app, COL_ACCENT, "ATtiny85 EEPROM Programmer iniciado (F1-F4 Views, F5-F8 Decode)");
+    app_log(app, COL_ACCENT, "ATtiny85 Programmer Dual I2C+SPI pronto (F1-F4 Views, F5-F8 Decode)");
     app_try_connect(app, true);
 
     SDL_StartTextInput(app->window);
@@ -1497,40 +1545,38 @@ int main(int argc, char **argv) {
         app_poll_dialog(app);
         if (app->stats_dirty) app_recalc_stats(app);
 
-        int win_w = 1360, win_h = 840;
+        int win_w = 1380, win_h = 860;
         SDL_GetWindowSize(app->window, &win_w, &win_h);
         float W = (float)win_w;
         float H = (float)win_h;
 
         ui_begin_frame(app->ui, mx, my, mouse_down, mouse_clicked);
 
-        /* Clear background */
         SDL_SetRenderDrawColor(app->ren, COL_BG.r, COL_BG.g, COL_BG.b, 255);
         SDL_RenderClear(app->ren);
 
         /* ================= ROW 1: Top Header Bar (52px) ================= */
-        SDL_FRect top_bar = { 0, 0, W, 52.0f };
-        ui_fill_rect(app->ui, top_bar, COL_HEADER);
+        ui_fill_rect(app->ui, (SDL_FRect){ 0, 0, W, 52.0f }, COL_HEADER);
         ui_hline(app->ui, 0, W, 52.0f, COL_BORDER);
 
         ui_label(app->ui, 14.0f, 14.0f, "ATtiny85 EEPROM", COL_ACCENT, 2);
-        ui_badge(app->ui, (SDL_FRect){ 194.0f, 15.0f, 88.0f, 22.0f }, "CH341-Style", COL_CARD, COL_TEXT_DIM);
 
-        /* Connection Status Badge */
+        /* Connection Badge */
         if (app->connected) {
             char conn_lbl[40];
-            snprintf(conn_lbl, sizeof(conn_lbl), "USB OK (v%u.%u)", app->dev_info.ver_major, app->dev_info.ver_minor);
-            ui_badge(app->ui, (SDL_FRect){ 296.0f, 13.0f, 124.0f, 26.0f }, conn_lbl, (SDL_Color){16, 60, 44, 255}, COL_GREEN);
+            snprintf(conn_lbl, sizeof(conn_lbl), "USB v%u.%u", app->dev_info.ver_major, app->dev_info.ver_minor);
+            ui_badge(app->ui, (SDL_FRect){ 194.0f, 13.0f, 88.0f, 26.0f }, conn_lbl, (SDL_Color){16, 60, 44, 255}, COL_GREEN);
         } else {
-            ui_badge(app->ui, (SDL_FRect){ 296.0f, 13.0f, 124.0f, 26.0f }, "Desconectado", (SDL_Color){68, 28, 30, 255}, COL_RED);
+            ui_badge(app->ui, (SDL_FRect){ 194.0f, 13.0f, 102.0f, 26.0f }, "Desconectado", (SDL_Color){68, 28, 30, 255}, COL_RED);
         }
 
-        if (ui_button(app->ui, (SDL_FRect){ 428.0f, 11.0f, 96.0f, 30.0f }, "Reconectar", BTN_NORMAL, app->job_running)) {
+        if (ui_button(app->ui, (SDL_FRect){ 304.0f, 11.0f, 92.0f, 30.0f }, "Reconectar", BTN_NORMAL, app->job_running)) {
             app_try_connect(app, false);
         }
-        if (ui_button(app->ui, (SDL_FRect){ 530.0f, 11.0f, 64.0f, 30.0f }, app->led_state ? "LED:ON" : "LED",
-                      app->led_state ? BTN_ACTIVE : BTN_NORMAL, !app->connected || app->job_running)) {
-            uint8_t next_mode = app->led_state ? 2 : 1; /* toggle forced ON / auto */
+        if (ui_button(app->ui, (SDL_FRect){ 402.0f, 11.0f, 60.0f, 30.0f }, app->led_state ? "LED:ON" : "LED",
+                      app->led_state ? BTN_ACTIVE : BTN_NORMAL,
+                      !app->connected || app->job_running || app->bus_mode == BUS_SPI)) {
+            uint8_t next_mode = app->led_state ? 2 : 1;
             if (usb_dev_set_led(app->usb, next_mode, &app->led_state)) {
                 app_log(app, COL_ACCENT, "LED Digispark: %s", app->led_state ? "LIGADO" : "AUTO/OFF");
             } else {
@@ -1539,57 +1585,80 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Chip Selector (< 24Cxx >) */
-        const EepromChip *chip = chip_get(app->chip_idx);
-        float cx = W - 470.0f;
-        if (cx < 606.0f) cx = 606.0f;
-        ui_label(app->ui, cx, 17.0f, "Chip:", COL_TEXT_DIM, 1);
-        if (ui_button(app->ui, (SDL_FRect){ cx + 44.0f, 11.0f, 28.0f, 30.0f }, "<", BTN_NORMAL, app->job_running)) {
-            app->chip_idx = (app->chip_idx - 1 + chip_count()) % chip_count();
-            app->selected = 0;
-            app->scroll_row = 0.0f;
-            app->stats_dirty = true;
-            app_log(app, COL_ACCENT, "Chip selecionado: %s (%u bytes)",
-                    chip_get(app->chip_idx)->name, chip_get(app->chip_idx)->size_bytes);
+        /* Bus Mode Switcher: [ I2C 24Cxx ] [ SPI 25xxx ] */
+        float bx_bus = 478.0f;
+        if (ui_button(app->ui, (SDL_FRect){ bx_bus, 11.0f, 88.0f, 30.0f }, "I2C 24Cxx",
+                      app->bus_mode == BUS_I2C ? BTN_ACTIVE : BTN_NORMAL, app->job_running)) {
+            if (app->bus_mode != BUS_I2C) {
+                app_select_chip(app, 1, true); /* 24C02 */
+            }
         }
-        char chip_lbl[40];
-        snprintf(chip_lbl, sizeof(chip_lbl), "%s (%u B)", chip->name, chip->size_bytes);
-        ui_badge(app->ui, (SDL_FRect){ cx + 76.0f, 11.0f, 146.0f, 30.0f }, chip_lbl, COL_CARD, COL_TEXT);
-        if (ui_button(app->ui, (SDL_FRect){ cx + 226.0f, 11.0f, 28.0f, 30.0f }, ">", BTN_NORMAL, app->job_running)) {
-            app->chip_idx = (app->chip_idx + 1) % chip_count();
-            app->selected = 0;
-            app->scroll_row = 0.0f;
-            app->stats_dirty = true;
-            app_log(app, COL_ACCENT, "Chip selecionado: %s (%u bytes)",
-                    chip_get(app->chip_idx)->name, chip_get(app->chip_idx)->size_bytes);
+        if (ui_button(app->ui, (SDL_FRect){ bx_bus + 92.0f, 11.0f, 92.0f, 30.0f }, "SPI 25xxx",
+                      app->bus_mode == BUS_SPI ? BTN_ACTIVE : BTN_NORMAL, app->job_running)) {
+            if (app->bus_mode != BUS_SPI) {
+                app_select_chip(app, chip_first_for_bus(BUS_SPI), true); /* MX25L4005 */
+            }
         }
 
-        /* I2C Address Selector (< 0x50 >) */
-        float ix = cx + 268.0f;
-        ui_label(app->ui, ix, 17.0f, "I2C:", COL_TEXT_DIM, 1);
-        if (ui_button(app->ui, (SDL_FRect){ ix + 34.0f, 11.0f, 26.0f, 30.0f }, "<", BTN_NORMAL, app->job_running)) {
-            app->i2c_addr = (app->i2c_addr <= 0x50) ? 0x57 : (uint8_t)(app->i2c_addr - 1);
+        /* Chip Selector (< MX25L4005 (512 KB) >) */
+        const EepromChip *chip = chip_get(app->chip_idx);
+        float cx = W - 472.0f;
+        if (cx < 674.0f) cx = 674.0f;
+        ui_label(app->ui, cx, 17.0f, "Chip:", COL_TEXT_DIM, 1);
+        if (ui_button(app->ui, (SDL_FRect){ cx + 44.0f, 11.0f, 28.0f, 30.0f }, "<", BTN_NORMAL, app->job_running)) {
+            app_select_chip(app, chip_next_for_bus(app->chip_idx, app->bus_mode, -1), true);
+            chip = chip_get(app->chip_idx);
         }
-        char addr_lbl[12];
-        snprintf(addr_lbl, sizeof(addr_lbl), "0x%02X", app->i2c_addr);
-        ui_badge(app->ui, (SDL_FRect){ ix + 64.0f, 11.0f, 58.0f, 30.0f }, addr_lbl, COL_CARD, COL_ACCENT);
-        if (ui_button(app->ui, (SDL_FRect){ ix + 126.0f, 11.0f, 26.0f, 30.0f }, ">", BTN_NORMAL, app->job_running)) {
-            app->i2c_addr = (app->i2c_addr >= 0x57) ? 0x50 : (uint8_t)(app->i2c_addr + 1);
+        char sz_lbl[16], chip_lbl[44];
+        format_size_human(chip->size_bytes, sz_lbl, sizeof(sz_lbl));
+        snprintf(chip_lbl, sizeof(chip_lbl), "%s (%s)", chip->name, sz_lbl);
+        ui_badge(app->ui, (SDL_FRect){ cx + 76.0f, 11.0f, 162.0f, 30.0f }, chip_lbl, COL_CARD, COL_TEXT);
+        if (ui_button(app->ui, (SDL_FRect){ cx + 242.0f, 11.0f, 28.0f, 30.0f }, ">", BTN_NORMAL, app->job_running)) {
+            app_select_chip(app, chip_next_for_bus(app->chip_idx, app->bus_mode, +1), true);
+            chip = chip_get(app->chip_idx);
+        }
+
+        /* Right of Chip Selector: I2C Addr (< 0x50 >) OR SPI Voltage Safety Badge */
+        float ix = cx + 280.0f;
+        if (app->bus_mode == BUS_I2C) {
+            ui_label(app->ui, ix, 17.0f, "I2C:", COL_TEXT_DIM, 1);
+            if (ui_button(app->ui, (SDL_FRect){ ix + 34.0f, 11.0f, 26.0f, 30.0f }, "<", BTN_NORMAL, app->job_running)) {
+                app->i2c_addr = (app->i2c_addr <= 0x50) ? 0x57 : (uint8_t)(app->i2c_addr - 1);
+            }
+            char addr_lbl[12];
+            snprintf(addr_lbl, sizeof(addr_lbl), "0x%02X", app->i2c_addr);
+            ui_badge(app->ui, (SDL_FRect){ ix + 64.0f, 11.0f, 56.0f, 30.0f }, addr_lbl, COL_CARD, COL_ACCENT);
+            if (ui_button(app->ui, (SDL_FRect){ ix + 124.0f, 11.0f, 26.0f, 30.0f }, ">", BTN_NORMAL, app->job_running)) {
+                app->i2c_addr = (app->i2c_addr >= 0x57) ? 0x50 : (uint8_t)(app->i2c_addr + 1);
+            }
+        } else {
+            if (chip->voltage_3v3) {
+                ui_badge(app->ui, (SDL_FRect){ ix, 11.0f, 152.0f, 30.0f }, "ATENCAO: 3.3V ONLY!",
+                         (SDL_Color){80, 26, 26, 255}, COL_AMBER);
+            } else {
+                ui_badge(app->ui, (SDL_FRect){ ix, 11.0f, 152.0f, 30.0f }, "SPI EEPROM (3.3/5V)",
+                         COL_CARD, COL_GREEN);
+            }
         }
 
         /* ================= ROW 2: Hardware & File Action Bar (46px) ================= */
-        SDL_FRect act_bar = { 0, 52.0f, W, 46.0f };
-        ui_fill_rect(app->ui, act_bar, COL_TOOLBAR);
+        ui_fill_rect(app->ui, (SDL_FRect){ 0, 52.0f, W, 46.0f }, COL_TOOLBAR);
         ui_hline(app->ui, 0, W, 98.0f, COL_BORDER);
 
-        float bx = 12.0f;
-        float by = 60.0f;
-        float bh = 30.0f;
+        float bx = 12.0f, by = 60.0f, bh = 30.0f;
 
-        if (ui_button(app->ui, (SDL_FRect){ bx, by, 86.0f, bh }, "Scan I2C", BTN_NORMAL, app->job_running)) {
-            app_start_job(app, JOB_SCAN);
+        if (app->bus_mode == BUS_SPI) {
+            if (ui_button(app->ui, (SDL_FRect){ bx, by, 96.0f, bh }, "Detectar ID", BTN_NORMAL, app->job_running)) {
+                app_start_job(app, JOB_DETECT_SPI);
+            }
+            bx += 102.0f;
+        } else {
+            if (ui_button(app->ui, (SDL_FRect){ bx, by, 96.0f, bh }, "Scan I2C", BTN_NORMAL, app->job_running)) {
+                app_start_job(app, JOB_SCAN_I2C);
+            }
+            bx += 102.0f;
         }
-        bx += 92.0f;
+
         if (ui_button(app->ui, (SDL_FRect){ bx, by, 82.0f, bh }, "Ler Chip", BTN_PRIMARY, app->job_running)) {
             app_start_job(app, JOB_READ);
         }
@@ -1630,29 +1699,26 @@ int main(int argc, char **argv) {
         }
         bx += 100.0f;
         if (ui_button(app->ui, (SDL_FRect){ bx, by, 68.0f, bh }, "Fill FF", BTN_NORMAL, app->job_running)) {
-            memset(app->buf, 0xFF, chip->size_bytes);
-            memset(app->modified, 1, chip->size_bytes);
-            memset(app->mismatch, 0, chip->size_bytes);
+            memset(app->buf, 0xFF, app->buf_size);
+            memset(app->modified, 1, app->buf_size);
+            memset(app->mismatch, 0, app->buf_size);
             app->stats_dirty = true;
             app_log(app, COL_AMBER, "Buffer preenchido com 0xFF");
         }
         bx += 74.0f;
         if (ui_button(app->ui, (SDL_FRect){ bx, by, 64.0f, bh }, "Demo", BTN_NORMAL, app->job_running)) {
-            fill_demo_buffer(app->buf, chip->size_bytes, chip);
-            memset(app->modified, 0, chip->size_bytes);
-            memset(app->mismatch, 0, chip->size_bytes);
+            fill_demo_buffer(app->buf, app->buf_size, chip);
+            memset(app->modified, 0, app->buf_size);
+            memset(app->mismatch, 0, app->buf_size);
             app->stats_dirty = true;
             app_log(app, COL_ACCENT, "Dados de demonstracao carregados no buffer");
         }
 
         /* ================= ROW 3: View Tabs & Decode Switcher (42px) ================= */
-        SDL_FRect mode_bar = { 0, 98.0f, W, 42.0f };
-        ui_fill_rect(app->ui, mode_bar, COL_SURFACE);
+        ui_fill_rect(app->ui, (SDL_FRect){ 0, 98.0f, W, 42.0f }, COL_SURFACE);
         ui_hline(app->ui, 0, W, 140.0f, COL_BORDER);
 
-        float tx = 12.0f;
-        float ty = 104.0f;
-        float th = 31.0f;
+        float tx = 12.0f, ty = 104.0f, th = 31.0f;
         if (ui_tab(app->ui, (SDL_FRect){ tx, ty, 108.0f, th }, "Hex Editor", app->view_mode == VIEW_HEX)) {
             app->view_mode = VIEW_HEX; app_clear_edit(app);
         }
@@ -1670,7 +1736,6 @@ int main(int argc, char **argv) {
         }
         tx += 156.0f;
 
-        /* Context actions per view */
         if (app->view_mode == VIEW_CSV) {
             if (ui_button(app->ui, (SDL_FRect){ tx, ty + 1.0f, 134.0f, 28.0f },
                           app->csv_detailed ? "Layout: Detalhado" : "Layout: Matriz 16", BTN_NORMAL, false)) {
@@ -1685,7 +1750,6 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Decode Mode Segmented Control (Right side of Row 3) */
         float dx = W - 368.0f;
         ui_label(app->ui, dx, 111.0f, "Decode:", COL_TEXT_DIM, 1);
         dx += 60.0f;
@@ -1702,36 +1766,29 @@ int main(int argc, char **argv) {
         float status_h = 34.0f;
         float body_y = 148.0f;
         float body_h = H - body_y - status_h - 8.0f;
-        float side_w = 324.0f;
+        float side_w = 336.0f;
         float main_w = W - side_w - 28.0f;
 
         SDL_FRect main_panel = { 10.0f, body_y, main_w, body_h };
         ui_fill_rect(app->ui, main_panel, COL_BG);
         ui_stroke_rect(app->ui, main_panel, COL_BORDER);
 
-        if (app->view_mode == VIEW_HEX) {
-            render_view_hex(app, main_panel, mx, my, mouse_down, mouse_clicked);
-        } else if (app->view_mode == VIEW_TEXT) {
-            render_view_text(app, main_panel, mx, my, mouse_down, mouse_clicked);
-        } else if (app->view_mode == VIEW_CSV) {
-            render_view_csv(app, main_panel, mx, my, mouse_down, mouse_clicked);
-        } else {
-            render_view_cells(app, main_panel, mx, my, mouse_down, mouse_clicked);
-        }
+        if (app->view_mode == VIEW_HEX)        render_view_hex(app, main_panel, mx, my, mouse_down, mouse_clicked);
+        else if (app->view_mode == VIEW_TEXT)  render_view_text(app, main_panel, mx, my, mouse_down, mouse_clicked);
+        else if (app->view_mode == VIEW_CSV)   render_view_csv(app, main_panel, mx, my, mouse_down, mouse_clicked);
+        else                                   render_view_cells(app, main_panel, mx, my, mouse_down, mouse_clicked);
 
         SDL_FRect side_panel = { main_panel.x + main_panel.w + 8.0f, body_y, side_w, body_h };
         render_sidebar(app, side_panel, mx, my, mouse_clicked);
 
         /* ================= BOTTOM STATUS BAR (34px) ================= */
-        SDL_FRect sbar = { 0, H - status_h, W, status_h };
-        ui_fill_rect(app->ui, sbar, COL_HEADER);
+        ui_fill_rect(app->ui, (SDL_FRect){ 0, H - status_h, W, status_h }, COL_HEADER);
         ui_hline(app->ui, 0, W, H - status_h, COL_BORDER);
 
         if (app->job_running) {
-            uint32_t done = 0, total = 1;
             SDL_LockMutex(app->job_mutex);
-            done = app->job_done;
-            total = app->job_total ? app->job_total : 1;
+            uint32_t done = app->job_done;
+            uint32_t total = app->job_total ? app->job_total : 1;
             SDL_UnlockMutex(app->job_mutex);
 
             float frac = (float)done / (float)total;
@@ -1747,7 +1804,7 @@ int main(int argc, char **argv) {
             ui_label(app->ui, 438.0f, H - 25.0f, "Executando operacao USB no ATtiny85...", COL_ACCENT, 0);
         } else if (app->edit_len > 0) {
             char ed[96];
-            snprintf(ed, sizeof(ed), "Editando [0x%04X]: '%s'  (Enter=confirmar, Esc=cancelar)",
+            snprintf(ed, sizeof(ed), "Editando [0x%06X]: '%s'  (Enter=confirmar, Esc=cancelar)",
                      app->selected, app->edit_buf);
             ui_label(app->ui, 14.0f, H - 24.0f, ed, COL_AMBER, 1);
         } else {
@@ -1756,20 +1813,25 @@ int main(int argc, char **argv) {
 
         char right_hint[96];
         snprintf(right_hint, sizeof(right_hint),
-                 "Sel: 0x%04X | F1-F4: Modos | F5-F8: ASCII/HEX/BIN/DEC", app->selected);
+                 "Sel: 0x%06X | F1-F4: Modos | F5-F8: ASCII/HEX/BIN/DEC", app->selected);
         float rw = ui_label_width(app->ui, right_hint, 0);
         ui_label(app->ui, W - rw - 14.0f, H - 24.0f, right_hint, COL_TEXT_MUTED, 0);
 
         SDL_RenderPresent(app->ren);
     }
 
-    /* Clean shutdown */
     if (app->job_running) {
         SDL_LockMutex(app->job_mutex);
         app->job_cancel = true;
         SDL_UnlockMutex(app->job_mutex);
         SDL_WaitThread(app->job_thread, NULL);
     }
+
+    free(app->buf);
+    free(app->modified);
+    free(app->mismatch);
+    free(app->job_buf);
+    free(app->job_mismatch);
 
     SDL_StopTextInput(app->window);
     SDL_DestroyMutex(app->job_mutex);

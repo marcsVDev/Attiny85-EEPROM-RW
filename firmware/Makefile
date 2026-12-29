@@ -1,4 +1,4 @@
-# ATtiny85 Digispark EEPROM Programmer Firmware Makefile
+# ATtiny85 Digispark EEPROM & SPI Flash Programmer Firmware Makefile
 MCU     := attiny85
 F_CPU   := 16500000UL
 TARGET  := attiny_eeprom
@@ -16,8 +16,8 @@ CFLAGS  := -Wall -Wextra -Os -mmcu=$(MCU) -DF_CPU=$(F_CPU) \
 ASFLAGS := -x assembler-with-cpp -mmcu=$(MCU) -DF_CPU=$(F_CPU) -I. -I$(USBDRV)
 LDFLAGS := -mmcu=$(MCU) -Wl,--gc-sections
 
-BUILD   := build
-OBJS    := $(BUILD)/main.o $(BUILD)/i2c.o $(BUILD)/usbdrv.o $(BUILD)/usbdrvasm.o
+BUILD   := obj
+OBJS    := $(BUILD)/main.o $(BUILD)/i2c.o $(BUILD)/spi.o $(BUILD)/usbdrv.o $(BUILD)/usbdrvasm.o
 
 .PHONY: all clean size flash
 
@@ -26,10 +26,13 @@ all: $(TARGET).hex size
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/main.o: main.c usbconfig.h i2c.h ../common/protocol.h | $(BUILD)
+$(BUILD)/main.o: main.c usbconfig.h i2c.h spi.h ../common/protocol.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/i2c.o: i2c.c i2c.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/spi.o: spi.c spi.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/usbdrv.o: $(USBDRV)/usbdrv.c usbconfig.h | $(BUILD)

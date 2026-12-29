@@ -3,6 +3,7 @@
 *.elf
 *.hex
 firmware/build/
+firmware/obj/
 app/eeprom_gui
 tools/
 
