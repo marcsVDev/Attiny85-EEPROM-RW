@@ -72,8 +72,8 @@ Olhando o **MX25L4005** (DIP-8 ou SOIC-8) **de cima** com o chanfro (`U`) / boli
   GND ──────────────────┴───────────────────────────────► Pino 4 (GND) + GND do AMS1117-3.3
 ```
 ### Imagens (Funcionando no modo SPI)
-![imagem1](imgs/imagem1.png)
-![imagem2](imgs/imagem2.png)
+![imagem1](imgs/image1.jpg)
+![imagem2](imgs/image2.jpg)
 
 
 ### Lista de peças para SPI 3.3V (MX25L4005)
