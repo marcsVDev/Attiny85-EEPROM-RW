@@ -71,6 +71,10 @@ Olhando o **MX25L4005** (DIP-8 ou SOIC-8) **de cima** com o chanfro (`U`) / boli
                         │
   GND ──────────────────┴───────────────────────────────► Pino 4 (GND) + GND do AMS1117-3.3
 ```
+### Imagens (Funcionando no modo SPI)
+![imagem1](imgs/imagem1.png)
+![imagem2](imgs/imagem2.png)
+
 
 ### Lista de peças para SPI 3.3V (MX25L4005)
 - 1× Regulador **3.3V** (ex.: `AMS1117-3.3` + capacitor 10 µF na saída, ou fonte externa 3.3V com **GND em comum** com o Digispark)
